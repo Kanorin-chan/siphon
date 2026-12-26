@@ -1,0 +1,47 @@
+[package]
+name = "siphon"
+version = "0.1.0"
+edition = "2024"
+description = "A light audio mixer, EQ and mic chain for Windows 11"
+license = "MIT"
+repository = "https://github.com/Kanorin-chan/siphon"
+
+[dependencies]
+# The tag that has the low latency model. crates.io only has an older version.
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", tag = "v0.5.6", default-features = false, features = ["tract", "default-model-ll"] }
+ndarray = "0.15"
+eframe = { version = "0.35.0", default-features = false, features = ["glow", "default_fonts"] }
+egui-phosphor = { version = "0.13.0", default-features = false, features = ["regular", "fill", "bold"] }
+rtrb = "0.4.1"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+wasapi = "0.28.0"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.62.2"
+realfft = "3.5"
+
+# The audio thread is unusable unoptimised.
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[build-dependencies]
+winresource = "0.1.34"

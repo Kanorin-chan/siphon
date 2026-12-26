@@ -1,0 +1,142 @@
+<div align="center">
+
+# Siphon
+
+### You like SteelSeries Sonar. You don't like the thirteen processes that come with it.
+
+A mixer, a real EQ and a clean mic for Windows 11.
+One exe. No account. No RGB. Free, and the code is right here.
+
+[**Download**](https://github.com/Kanorin-chan/siphon/releases) · [Is it for you?](#before-you-switch) · [Set it up](#set-it-up) · [Build it](#build-it-yourself)
+
+<img src="docs/img/mixer.png" alt="Siphon's mixer: Master, Game, Chat, Media, Aux and Mic, each with a fader for you and one for your stream" width="900">
+
+</div>
+
+## So, about Sonar
+
+Sonar is good. I used it every day. Game, Chat and Media on their own faders, a proper parametric EQ, music into the mic: that is how PC audio should work. It's free, too.
+
+Then I opened Task Manager.
+
+All I wanted was an equalizer. I got a whole gaming suite, with tools for hardware I don't even own. So I built the part I actually used.
+
+| Same PC, same earphone | SteelSeries GG with Sonar | Siphon |
+|---|---|---|
+| Processes | 13 | **2** (the second one only waits, in case the first one crashes) |
+| Memory in Task Manager | about 620 MB | **about 70 MB**, with AI noise cancelling running |
+| Delay added to games | 41 ms | **4 ms** in low latency mode, 16 ms without |
+| Different EQ for headphones and speakers | No, one per channel | **Yes, it switches with the output** |
+| Open source | No | **Yes, MIT** |
+
+<sub>Measured in December 2026 on one PC (Ryzen 7 7800X3D, Windows 11). GG does more than Sonar, and its numbers include all of it. The delay is from app to ear, with an earbud held against a microphone. Your numbers will differ.</sub>
+
+## What you get
+
+**An EQ that knows what you're listening on.** Bass that is right for headphones is wrong with a subwoofer. Siphon keeps one curve per channel *and per output*, and changes it when you switch.
+
+<img src="docs/img/eq.png" alt="The equalizer page with ten numbered bands and a curve" width="900">
+
+- **10 bands per channel**, six filter types, plus Bass, Voice and Treble sliders. Played side by side with the same settings, it lands within 0.03 dB of Sonar on Game and Chat, and 0.3 dB on Media.
+- **Drag an app onto a channel.** It stays there next time.
+- **Two mixes.** One for you, one for Discord or your stream. Yes, you can play music into your mic.
+- **ChatMix, volume boost and Smart Volume.**
+- **Your Sonar presets come along.** If Sonar is installed, Siphon reads your presets and favourites from it. It only reads, and changes nothing there.
+
+**A mic chain that isn't an afterthought.** AI noise cancelling ([DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet), running on your own CPU), noise gate, compressor, EQ, and echo removal that takes your speakers back out of your mic.
+
+<img src="docs/img/mic.png" alt="The microphone page with equalizer, AI noise cancellation, compressor, noise reduction and noise gate" width="900">
+
+**It tells you the truth.** The self check shows the device that is really playing, not the one you asked for, and who is listening to your mic right now.
+
+<img src="docs/img/self-check.png" alt="The self check list, with a green, yellow or red mark for each part" width="900">
+
+**It stays on your PC.** No account, no telemetry, no internet connection. Settings are files in `%LOCALAPPDATA%\siphon`.
+
+## Before you switch
+
+Lighter also means less. Stay with Sonar if you need any of these:
+
+- **Spatial audio.** The switch is drawn, but it does nothing yet, and it says so.
+- **Install and forget.** Sonar brings its own audio driver. Siphon has none, so it borrows virtual devices from Steam and VB-CABLE, and you set those up yourself.
+- **Presets out of the box.** Siphon ships with none. You import yours from Sonar or draw your own.
+- **Something proven.** It has run every day on exactly one PC: mine. Yours will find bugs mine didn't.
+
+And know these:
+
+- **The 4 ms is for games only.** Everything else gets about 40 ms, the same as Sonar. You won't notice it with music.
+- **Low latency mode takes the output for itself.** Every app then has to go through Siphon. It places them for you.
+- **The noise cancelling was never compared with Sonar's.** I can't tell you which one is better.
+- **I haven't tested it with anti-cheat games.** Siphon puts nothing inside a game, it only uses Windows' own sound routing, but I can't promise what an anti-cheat thinks of that.
+- **It moves apps with a Windows interface Microsoft never documented.** A Windows update could break it.
+- **The exe isn't signed,** so Windows will warn you. It is about 65 MB, because the noise cancelling model is inside.
+
+## Set it up
+
+You need **Windows 11**. Windows 10 is too old for grabbing the sound of a single app.
+
+**1. Get the virtual devices**
+
+| For | You need |
+|---|---|
+| Games, and low latency mode | `Steam Streaming Speakers`. Steam installs it, with `Steam Streaming Microphone`, the first time you stream from this PC with Remote Play |
+| All other apps | A `Realtek Digital Output` with nothing plugged in. If you have none, Siphon uses `Steam Streaming Microphone` instead |
+| Others hearing your mix | [VB-CABLE](https://vb-audio.com/Cable/), or `Steam Streaming Microphone` if it isn't already used above |
+
+No optical output? Then get VB-CABLE too, or there will be no virtual mic. That setup is new and hasn't been tried on a real PC yet, so please [tell me how it goes](https://github.com/Kanorin-chan/siphon/issues).
+
+**2. Start it**
+
+1. Close SteelSeries GG if it is running. Two programs moving the same apps will fight.
+2. Get `siphon.exe` from [Releases](https://github.com/Kanorin-chan/siphon/releases) and run it.
+3. Click the gear on **Master** and pick your output and microphone. Low latency is there too.
+4. Drag your apps onto the channels.
+5. In Discord, pick the microphone that Siphon names in the same place.
+6. Click the pulse icon at the top right. Anything that isn't working is on that list.
+
+To start it with Windows, run `siphon.exe install` once in a terminal.
+
+**3. Get rid of it**
+
+Closing the window only hides it. **Quit** in the tray icon's menu gives every app and your default speaker back to Windows. If Siphon crashes, the second process does the same. Then delete `%LOCALAPPDATA%\siphon`, and if you used `install`:
+
+```
+reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Siphon /f
+```
+
+## How it works
+
+```
+ Game  ----+
+ Discord --+--> silent device       apps think this is your speaker
+ Music ----+         |
+                     v
+      Game    Chat    Media    Aux        each with its own EQ
+        |       |       |       |
+        +-- your faders --------+--> limiter --> headphones or speakers
+        +-- stream faders ------+--> limiter --> virtual mic --> Discord
+                                          ^
+ Your mic --> echo --> noise --> gate --> compressor --> EQ
+```
+
+Sonar does its work inside its own driver. Siphon is a normal program: it parks your apps on a device you can't hear, picks up their sound, and plays the result. No driver of mine means a bug of mine can't blue-screen your PC.
+
+It is written in Rust, with [egui](https://github.com/emilk/egui) for the window. No browser inside.
+
+## Build it yourself
+
+Install [Rust](https://rustup.rs) 1.94 or newer and Visual Studio's C++ build tools, then:
+
+```
+git clone https://github.com/Kanorin-chan/siphon
+cd siphon
+cargo build --release
+```
+
+`cargo test` runs the tests. The first build takes a few minutes.
+
+## Licence
+
+[MIT](LICENSE). Use it, change it, share it. What it is built on is in [THIRD-PARTY.md](THIRD-PARTY.md).
+
+Siphon is not made by, connected to or approved by SteelSeries, Valve or VB-Audio. Their names are used only to say what it works with.
