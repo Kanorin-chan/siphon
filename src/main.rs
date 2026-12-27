@@ -42,7 +42,7 @@ fn main() {
         "sweep" => probe::sweep(s(1), s(2), f(3, 0.03), s(4), f(5, 0.0)),
         "oursweep" => probe::oursweep(f(1, 0.0) as usize, f(2, 0.0) as usize, s(3), s(4)),
         "clicker" => probe::clicker(s(1), f(2, 10.0), f(3, 0.2), s(4)),
-        "air" => probe::air(s(1), s(2), f(3, 0.2)),
+        "air" => probe::air(s(1), s(2), f(3, 0.2), s(4)),
         "talk" => probe::talk(s(1), f(2, 30.0), s(3)),
         "chain" => probe::chain(&a[1..].iter().map(String::as_str).collect::<Vec<_>>()),
         "loud" => probe::loud(s(1)),

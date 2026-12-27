@@ -1448,8 +1448,17 @@ fn arrival(rec: &[(f64, f32)], sent: &[f64]) -> Option<(f64, usize, f32)> {
     Some(((at * STEP) as f64 / 48.0, all.len(), top / quiet[quiet.len() / 2].max(1e-9)))
 }
 
-/// True delay through the air: an earbud held against a microphone. Same app, four routes.
-pub fn air(out: &str, mic: &str, amp: f32) -> Res<()> {
+/// The first 200 ms after each click, one after the other, for `tools/wave_chart.py`.
+fn save_clicks(rec: &[(f64, f32)], sent: &[f64], file: &str) -> Res<()> {
+    const LEN: usize = 9600;
+    let from = |s: &f64| Some(rec.partition_point(|x| x.0 < *s)).filter(|i| *i > 0 && i + LEN <= rec.len() && rec[*i].0 - s < 10_000.0);
+    let bytes: Vec<u8> = sent.iter().filter_map(from).flat_map(|i| rec[i..i + LEN].iter().flat_map(|x| x.1.to_le_bytes())).collect();
+    Ok(std::fs::write(file, bytes)?)
+}
+
+/// True delay through the air: an earbud held against a microphone. Same app, five routes.
+/// With a folder in `keep`, the recorded clicks stay there.
+pub fn air(out: &str, mic: &str, amp: f32, keep: &str) -> Res<()> {
     use crate::{engine::*, policy};
     const SECS: f32 = 10.0;
     // Tells a leftover guard that someone is in charge, or it gives our test app away.
@@ -1496,6 +1505,10 @@ pub fn air(out: &str, mic: &str, amp: f32) -> Res<()> {
             Some((m, n, clear)) if clear > 4.0 => {
                 let b = *base.get_or_insert(m);
                 println!("{what:<25} {m:>6.1} ms from app to ear   adds {:>5.1} ms   ({n} clicks, {clear:.0}x above the room)", m - b);
+                if !keep.is_empty() {
+                    std::fs::create_dir_all(keep)?;
+                    save_clicks(&rec, &sent, &format!("{keep}/{} {m:.1}.f32", what.replace(',', "")))?;
+                }
             }
             r => println!("{what:<25} not heard clearly {r:?}"),
         }

@@ -25,15 +25,23 @@ All I wanted was an equalizer. I got a whole gaming suite, with tools for hardwa
 |---|---|---|
 | Processes | 13 | **2** (the second one only waits, in case the first one crashes) |
 | Memory in Task Manager | about 620 MB | **about 70 MB**, with AI noise cancelling running |
-| Delay added to games | 41 ms | **4 ms** in low latency mode, 16 ms without |
+| Delay added to games | about 39 ms | **none** in low latency mode (4 ms at worst), about 16 ms without |
 | Different EQ for headphones and speakers | No, one per channel | **Yes, it switches with the output** |
 | Open source | No | **Yes, MIT** |
 
 <sub>Measured in December 2026 on one PC (Ryzen 7 7800X3D, Windows 11). GG does more than Sonar, and its numbers include all of it. The delay is from app to ear, with an earbud held against a microphone. Your numbers will differ.</sub>
 
-<img src="docs/img/delay.png" alt="Bar chart of the delay added to game sound: Sonar 41.2 ms, Siphon 16.2 ms, Siphon in low latency mode 4.0 ms" width="900">
+### Hear the difference? See it.
 
-<sub>Earlier runs that day put Sonar at 38 to 40 ms. To repeat it, close Siphon and use a debug build: `siphon air "<output>" "<microphone>"`. Sonar has to be installed.</sub>
+I played the same click through all of them and recorded it with an earbud held against a microphone.
+
+<img src="docs/img/waves.png" alt="Sound waves of the same click arriving at the ear: plain Windows after 73.0 ms, Sonar 37.2 ms later than that, Siphon 21.0 ms later, Siphon in low latency mode 4.0 ms earlier" width="900">
+
+That is one run. Here are all three:
+
+<img src="docs/img/delay.png" alt="Dot chart of the delay added to game sound compared with plain Windows, middle of three runs: Sonar 38.8 ms, Siphon 16.2 ms, Siphon in low latency mode minus 4.0 ms" width="900">
+
+<sub>Runs with unfinished versions of Siphon are left out. To repeat it, close Siphon and use a debug build: `siphon air "<output>" "<microphone>" 0.2 <folder>`, then `python tools/wave_chart.py <folder>`. Sonar has to be installed and running.</sub>
 
 ## What you get
 
@@ -68,7 +76,7 @@ Lighter also means less. Stay with Sonar if you need any of these:
 
 And know these:
 
-- **The 4 ms is for games only.** Other apps should get about 40 ms, much like Sonar, but I worked that number out and haven't measured it since the last fix. Before the fix it was 74 ms. You won't notice it with music.
+- **No added delay is for games only.** Other apps get about 30 ms in low latency mode, measured twice. You won't notice it with music.
 - **Low latency mode takes the output for itself.** Every app then has to go through Siphon. It places them for you.
 - **The noise cancelling was never compared with Sonar's.** I can't tell you which one is better.
 - **I haven't tested it with anti-cheat games.** Siphon puts nothing inside a game, it only uses Windows' own sound routing, but I can't promise what an anti-cheat thinks of that.
