@@ -84,7 +84,7 @@ pub struct Config {
     /// [earphone, speaker, any other device]. Only `active` ever plays.
     pub outs: Vec<OutCfg>,
     pub active: usize,
-    /// eq[channel][output]: the thing Sonar can't do.
+    /// eq[channel][output]: the thing Sonar can't do. What plays now, saved or not.
     pub eq: [Vec<Preset>; CHANS],
     /// 5 channels, then master.
     pub strips: [Strip; CHANS + 1],
@@ -104,9 +104,15 @@ pub struct Config {
     /// Presets he picked for a game himself: exe path -> preset name.
     #[serde(default)]
     pub game_presets: BTreeMap<String, String>,
-    /// His edits to presets not in use right now: (channel, output, preset).
+    /// His saved versions of presets: (channel, output, preset).
     #[serde(default)]
     pub kept: Vec<(usize, usize, Preset)>,
+    /// Presets he added to a channel, on top of the ones from Sonar.
+    #[serde(default)]
+    pub added: Vec<(usize, Preset)>,
+    /// False in settings from before the Save button, where every edit counted as saved.
+    #[serde(default)]
+    pub by_hand: bool,
     #[serde(default = "yes")]
     pub denoise_on: bool,
     #[serde(default = "half")]
@@ -194,7 +200,7 @@ pub struct Library {
 
 impl Config {
     pub fn load(outputs: &[crate::engine::Output]) -> (Config, Library) {
-        let lib = Library::load();
+        let mut lib = Library::load();
         let saved = std::fs::read(data_dir().join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
         let mut c: Config = saved.unwrap_or_else(|| Config::first_run(&lib));
         // Settings saved before the third slot existed have two.
@@ -220,6 +226,8 @@ impl Config {
             c.active = 0;
         }
         let _ = std::fs::remove_dir_all(import_dir());
+        lib.add(&c.added);
+        c.adopt_edits(&lib);
         (c, lib)
     }
 
@@ -232,16 +240,44 @@ impl Config {
         let strip = |p, s| Strip { vol: [1.0; 2], on: [p, s], mute: [false; 2] };
         let strips = [strip(true, false), strip(true, false), strip(true, false), strip(false, false), strip(false, true), strip(true, true)];
         let favs = sonar_favourites().into_iter().filter(|f| lib.presets.iter().any(|p| p.0 == f.0 && p.1.name == f.1)).collect();
-        Config { outs: vec![OutCfg::default(); SLOTS], active: 0, eq, strips, chatmix: 0.0, favs, stream: OutCfg::default(), mic: OutCfg::default(), direct: false, apps: BTreeMap::new(), game_presets: BTreeMap::new(), kept: Vec::new(), denoise_on: true, denoise: 0.5, mic_fx: MicFx::default(), window: WindowCfg::default() }
+        Config { outs: vec![OutCfg::default(); SLOTS], active: 0, eq, strips, chatmix: 0.0, favs, stream: OutCfg::default(), mic: OutCfg::default(), direct: false, apps: BTreeMap::new(), game_presets: BTreeMap::new(), kept: Vec::new(), added: Vec::new(), by_hand: false, denoise_on: true, denoise: 0.5, mic_fx: MicFx::default(), window: WindowCfg::default() }
     }
 
-    /// Puts preset `p` on a channel. Keeps his edits to the one it replaces, and brings back his edits to this one.
+    fn mine(&self, ch: usize, slot: usize, name: &str) -> Option<&Preset> {
+        self.kept.iter().find(|k| k.0 == ch && k.1 == slot && k.2.name == name).map(|k| &k.2)
+    }
+
+    /// Puts preset `p` on a channel, in his saved version if there is one. Unsaved changes are dropped.
     pub fn load_preset(&mut self, ch: usize, slot: usize, p: &Preset) {
-        let old = self.eq[ch][slot].clone();
-        self.kept.retain(|k| !(k.0 == ch && k.1 == slot && k.2.name == old.name));
-        self.kept.push((ch, slot, old));
-        let mine = self.kept.iter().find(|k| k.0 == ch && k.1 == slot && k.2.name == p.name).map(|k| k.2.clone());
-        self.eq[ch][slot] = mine.unwrap_or_else(|| p.clone());
+        self.eq[ch][slot] = self.mine(ch, slot, &p.name).unwrap_or(p).clone();
+    }
+
+    /// The preset in use as it was last saved, or the original.
+    pub fn saved(&self, lib: &Library, ch: usize, slot: usize) -> Preset {
+        let name = &self.eq[ch][slot].name;
+        self.mine(ch, slot, name).cloned().unwrap_or_else(|| lib.original(ch, name))
+    }
+
+    pub fn edited(&self, lib: &Library, ch: usize, slot: usize) -> bool {
+        self.eq[ch][slot] != self.saved(lib, ch, slot)
+    }
+
+    pub fn save_preset(&mut self, ch: usize, slot: usize) {
+        let now = self.eq[ch][slot].clone();
+        self.kept.retain(|k| !(k.0 == ch && k.1 == slot && k.2.name == now.name));
+        self.kept.push((ch, slot, now));
+    }
+
+    /// Once: what he had from before the Save button counts as saved.
+    fn adopt_edits(&mut self, lib: &Library) {
+        if std::mem::replace(&mut self.by_hand, true) {
+            return;
+        }
+        for (ch, slot) in (0..CHANS).flat_map(|ch| (0..SLOTS).map(move |s| (ch, s))) {
+            if self.edited(lib, ch, slot) {
+                self.save_preset(ch, slot);
+            }
+        }
     }
 
     pub fn save(&self) {
@@ -359,6 +395,22 @@ fn sonar_favourites() -> Vec<(usize, String)> {
 }
 
 impl Library {
+    /// A preset as it came. Flat when it is not in the list.
+    pub fn original(&self, ch: usize, name: &str) -> Preset {
+        let hit = self.presets.iter().find(|p| p.0 == ch && p.1.name == name).map(|p| p.1.clone());
+        hit.unwrap_or_else(|| Preset { name: name.into(), ..Default::default() })
+    }
+
+    /// His own go in between the others. One with the same name stays out, or he could not tell them apart.
+    fn add(&mut self, more: &[(usize, Preset)]) {
+        for m in more {
+            if !self.presets.iter().any(|p| p.0 == m.0 && p.1.name == m.1.name) {
+                self.presets.push(m.clone());
+            }
+        }
+        self.presets.sort_by_key(|p| p.1.name.to_lowercase());
+    }
+
     fn load() -> Library {
         let keep = data_dir().join("presets.json");
         let presets = rows("select vad, name, is_preset, data from configs order by name collate nocase");
@@ -394,6 +446,57 @@ mod tests {
         assert_eq!(big, WindowCfg { size: [1400.0, 900.0], maximized: true });
         assert_eq!(big.seen([0.0, 0.0], 0.86, false, true), big);
         assert_eq!(big.seen([0.0, 0.0], 0.86, false, false), big);
+    }
+
+    #[test]
+    fn a_moved_dot_changes_the_preset_only_when_saved() {
+        let named = |n: &str| Preset { name: n.into(), ..Default::default() };
+        let lib = Library { presets: vec![(MEDIA, named("Bass")), (MEDIA, named("Flat"))], games: HashMap::new() };
+        let mut c = Config::first_run(&lib);
+        c.adopt_edits(&lib);
+        let gain = |c: &Config, slot: usize| c.eq[MEDIA][slot].bands[2].gain;
+        let switch = |c: &mut Config| { c.load_preset(MEDIA, 1, &named("Flat")); c.load_preset(MEDIA, 1, &named("Bass")); };
+        c.load_preset(MEDIA, 0, &named("Bass"));
+        c.load_preset(MEDIA, 1, &named("Bass"));
+
+        c.eq[MEDIA][1].bands[2].gain = 5.0;
+        assert!(c.edited(&lib, MEDIA, 1) && !c.edited(&lib, MEDIA, 0));
+        switch(&mut c);
+        assert_eq!(gain(&c, 1), 0.0);
+
+        c.eq[MEDIA][1].bands[2].gain = 5.0;
+        c.save_preset(MEDIA, 1);
+        assert!(!c.edited(&lib, MEDIA, 1));
+        c.eq[MEDIA][1].bands[2].gain = 9.0;
+        assert_eq!(c.saved(&lib, MEDIA, 1).bands[2].gain, 5.0);
+        switch(&mut c);
+        assert_eq!((gain(&c, 1), gain(&c, 0)), (5.0, 0.0));
+        assert_eq!(lib.original(MEDIA, "Bass").bands[2].gain, 0.0);
+    }
+
+    #[test]
+    fn an_added_preset_shows_up_once_and_only_on_its_channel() {
+        let named = |n: &str, gain: f32| { let mut p = Preset { name: n.into(), ..Default::default() }; p.bands[0].gain = gain; p };
+        let mut lib = Library { presets: vec![(GAME, named("Apex", 1.0)), (MEDIA, named("Bass", 2.0))], games: HashMap::new() };
+        lib.add(&[(MEDIA, named("Apex", 3.0)), (MEDIA, named("Bass", 9.0))]);
+        assert_eq!(lib.presets.len(), 3);
+        assert_eq!([(GAME, "Apex"), (MEDIA, "Apex"), (MEDIA, "Bass")].map(|(ch, n)| lib.original(ch, n).bands[0].gain), [1.0, 3.0, 2.0]);
+    }
+
+    #[test]
+    fn edits_from_before_the_save_button_count_as_saved() {
+        let lib = Library { presets: Vec::new(), games: HashMap::new() };
+        let mut c = Config::first_run(&lib);
+        let mut stale = c.eq[MEDIA][1].clone();
+        stale.bands[2].gain = 9.0;
+        c.kept.push((MEDIA, 1, stale));
+        c.eq[MEDIA][1].bands[2].gain = 5.0;
+        c.adopt_edits(&lib);
+        assert_eq!((c.saved(&lib, MEDIA, 1).bands[2].gain, c.edited(&lib, MEDIA, 1)), (5.0, false));
+        // Only the first time: after that a change waits for the button.
+        c.eq[MEDIA][1].bands[2].gain = 7.0;
+        c.adopt_edits(&lib);
+        assert!(c.edited(&lib, MEDIA, 1));
     }
 
     #[test]

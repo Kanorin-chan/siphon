@@ -532,6 +532,7 @@ impl Window {
         let script = shot.as_ref().and_then(|s| match s.0.as_str() {
             "drag" => Some(vec!["chip:tone-child", "col:2"]),
             "dot" => Some(vec!["dot:2", "goal"]),
+            "save" => Some(vec!["save", "save"]),
             "speaker" => Some(vec!["out:1", "out:1"]),
             "flip" => Some(vec!["gear", "gear"]),
             "pick" => Some(vec!["sel:output", "sel:output"]),
@@ -545,7 +546,7 @@ impl Window {
         });
         let page = if shot.as_ref().is_some_and(|s| s.0 == "gate" || s.0 == "thresh") { Page::Chan(MIC) } else { page };
         let page = if shot.as_ref().is_some_and(|s| s.0 == "smart") { Page::Chan(MEDIA) } else { page };
-        let page = if shot.as_ref().is_some_and(|s| s.0 == "dot") { Page::Chan(GAME) } else { page };
+        let page = if shot.as_ref().is_some_and(|s| s.0 == "dot" || s.0 == "save") { Page::Chan(GAME) } else { page };
         let page = if shot.as_ref().is_some_and(|s| s.0 == "speaker") { Page::Chan(MEDIA) } else { page };
         let flipped = shot.as_ref().is_some_and(|s| s.0 == "pick" || s.0 == "choose" || s.0 == "lowlat");
         let shot = shot.map(|s| (s.1, 0));
@@ -1287,8 +1288,22 @@ impl Window {
         toggle(ui, Rect::from_min_size(pos2(r.left() + 24.0, y - 10.5), vec2(39.0, 21.0)), "eqon", &mut e.eq_on, COLOR[ch], true);
         txt(&p, pos2(r.left() + 75.0, y), Align2::LEFT_CENTER, "Equalizer", 14.5, "semi", WHITE);
         let reset = Rect::from_center_size(pos2(r.right() - 39.0, y), Vec2::splat(30.0));
-        if icon_button(ui, reset, "reset", ico::ARROW_COUNTER_CLOCKWISE, TEXT, false, "Back to the original preset").clicked() {
-            e = self.lib.presets.iter().find(|l| l.0 == ch && l.1.name == e.name).map_or_else(Preset::default, |l| l.1.clone());
+        // Moving things only tries them out. The preset itself changes with Save.
+        let edited = self.cfg.edited(&self.lib, ch, out);
+        let tip = if edited { "Undo, back to what you saved" } else { "Back to the original preset" };
+        if icon_button(ui, reset, "reset", ico::ARROW_COUNTER_CLOCKWISE, TEXT, false, tip).clicked() {
+            e = if edited { self.cfg.saved(&self.lib, ch, out) } else { self.lib.original(ch, &e.name) };
+        }
+        let mut save = false;
+        if edited {
+            let b = Rect::from_min_size(pos2(r.left() + 164.0, y - 13.0), vec2(56.0, 26.0));
+            let resp = ui.interact(b, ui.id().with("save"), Sense::click());
+            p.rect_filled(b, INNER, if resp.hovered() { WHITE } else { COLOR[ch] });
+            txt(&p, b.center(), Align2::CENTER_CENTER, "Save", 12.5, "semi", INK);
+            txt(&p, pos2(b.right() + 10.0, y), Align2::LEFT_CENTER, "Not saved", 11.5, "med", FAINT);
+            self.spots.insert("save".into(), b.center());
+            let to = if mic { String::new() } else { format!(" for {}", OUT[out].0.to_lowercase()) };
+            save = resp.on_hover_text(format!("Save as {}{to}", e.name)).clicked();
         }
 
         // 16.7 Hz to 24 kHz, +-13.75 dB.
@@ -1374,6 +1389,10 @@ impl Window {
         if e != before {
             self.cfg.eq[ch][out] = e;
             self.changed();
+        }
+        if save {
+            self.cfg.save_preset(ch, out);
+            self.dirty = true;
         }
     }
 
