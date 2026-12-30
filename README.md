@@ -4,7 +4,7 @@
 
 ### You like SteelSeries Sonar. You don't like the thirteen processes that come with it.
 
-A mixer, a real EQ and a clean mic for Windows 11.
+Siphon is a lightweight, open source alternative to SteelSeries Sonar: a mixer, a real EQ and a clean mic for Windows 11.
 One exe. No account. No RGB. Free, and the code is right here.
 
 [**Download**](https://github.com/Kanorin-chan/siphon/releases) · [Is it for you?](#before-you-switch) · [Set it up](#set-it-up) · [Build it](#build-it-yourself)
@@ -82,6 +82,26 @@ And know these:
 - **I haven't tested it with anti-cheat games.** Siphon puts nothing inside a game, it only uses Windows' own sound routing, but I can't promise what an anti-cheat thinks of that.
 - **It moves apps with a Windows interface Microsoft never documented.** A Windows update could break it.
 - **The exe isn't signed,** so Windows will warn you. It is about 65 MB, because the noise cancelling model is inside.
+
+## Quick answers
+
+**Is there a SteelSeries Sonar alternative that doesn't need the GG app?**
+Yes, this one. Siphon does the mixer, the EQ and the mic without SteelSeries GG installed. It has no spatial audio yet.
+
+**Do I need a SteelSeries headset?**
+No. I don't own one either.
+
+**Does it add delay to games?**
+Not in low latency mode. Without it, about 16 ms, against about 39 ms for Sonar on the same PC.
+
+**Can I play music into my mic on Discord?**
+Yes. Discord gets its own mix, so you choose what your friends hear.
+
+**Does it work on Windows 10?**
+No, only Windows 11.
+
+**Is it really free?**
+Yes. MIT licence, no account, no telemetry.
 
 ## Set it up
 
