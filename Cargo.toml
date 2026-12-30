@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "A light audio mixer, EQ and mic chain for Windows 11"
 license = "MIT"
-repository = "https://github.com/Kanorin-chan/siphon"
+repository = "https://github.com/Kanorin-chan/siphon-audio-mixer"
 
 [dependencies]
 # The tag that has the low latency model. crates.io only has an older version.

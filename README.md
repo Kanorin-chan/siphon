@@ -7,7 +7,7 @@
 Siphon is a lightweight, open source alternative to SteelSeries Sonar: a mixer, a real EQ and a clean mic for Windows 11.
 One exe. No account. No RGB. Free, and the code is right here.
 
-[**Download**](https://github.com/Kanorin-chan/siphon/releases) · [Is it for you?](#before-you-switch) · [Set it up](#set-it-up) · [Build it](#build-it-yourself)
+[**Download**](https://github.com/Kanorin-chan/siphon-audio-mixer/releases) · [Is it for you?](#before-you-switch) · [Set it up](#set-it-up) · [Build it](#build-it-yourself)
 
 <img src="docs/img/mixer.png" alt="Siphon's mixer: Master, Game, Chat, Media, Aux and Mic, each with a fader for you and one for your stream" width="900">
 
@@ -115,12 +115,12 @@ You need **Windows 11**. Windows 10 is too old for grabbing the sound of a singl
 | All other apps | A `Realtek Digital Output` with nothing plugged in. If you have none, Siphon uses `Steam Streaming Microphone` instead |
 | Others hearing your mix | [VB-CABLE](https://vb-audio.com/Cable/), or `Steam Streaming Microphone` if it isn't already used above |
 
-No optical output? Then get VB-CABLE too, or there will be no virtual mic. That setup is new and hasn't been tried on a real PC yet, so please [tell me how it goes](https://github.com/Kanorin-chan/siphon/issues).
+No optical output? Then get VB-CABLE too, or there will be no virtual mic. That setup is new and hasn't been tried on a real PC yet, so please [tell me how it goes](https://github.com/Kanorin-chan/siphon-audio-mixer/issues).
 
 **2. Start it**
 
 1. Close SteelSeries GG if it is running. Two programs moving the same apps will fight.
-2. Get `siphon.exe` from [Releases](https://github.com/Kanorin-chan/siphon/releases) and run it.
+2. Get `siphon.exe` from [Releases](https://github.com/Kanorin-chan/siphon-audio-mixer/releases) and run it.
 3. Click the gear on **Master** and pick your output and microphone. Low latency is there too.
 4. Drag your apps onto the channels.
 5. In Discord, pick the microphone that Siphon names in the same place.
@@ -160,8 +160,8 @@ It is written in Rust, with [egui](https://github.com/emilk/egui) for the window
 Install [Rust](https://rustup.rs) 1.94 or newer and Visual Studio's C++ build tools, then:
 
 ```
-git clone https://github.com/Kanorin-chan/siphon
-cd siphon
+git clone https://github.com/Kanorin-chan/siphon-audio-mixer
+cd siphon-audio-mixer
 cargo build --release
 ```
 
