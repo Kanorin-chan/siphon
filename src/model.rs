@@ -113,6 +113,12 @@ pub struct Config {
     /// False in settings from before the Save button, where every edit counted as saved.
     #[serde(default)]
     pub by_hand: bool,
+    /// Look for a new version once a day. Off: never online unless he clicks.
+    #[serde(default)]
+    pub daily: bool,
+    /// When that was last done, Unix seconds.
+    #[serde(default)]
+    pub looked: u64,
     #[serde(default = "yes")]
     pub denoise_on: bool,
     #[serde(default = "half")]
@@ -240,7 +246,7 @@ impl Config {
         let strip = |p, s| Strip { vol: [1.0; 2], on: [p, s], mute: [false; 2] };
         let strips = [strip(true, false), strip(true, false), strip(true, false), strip(false, false), strip(false, true), strip(true, true)];
         let favs = sonar_favourites().into_iter().filter(|f| lib.presets.iter().any(|p| p.0 == f.0 && p.1.name == f.1)).collect();
-        Config { outs: vec![OutCfg::default(); SLOTS], active: 0, eq, strips, chatmix: 0.0, favs, stream: OutCfg::default(), mic: OutCfg::default(), direct: false, apps: BTreeMap::new(), game_presets: BTreeMap::new(), kept: Vec::new(), added: Vec::new(), by_hand: false, denoise_on: true, denoise: 0.5, mic_fx: MicFx::default(), window: WindowCfg::default() }
+        Config { outs: vec![OutCfg::default(); SLOTS], active: 0, eq, strips, chatmix: 0.0, favs, stream: OutCfg::default(), mic: OutCfg::default(), direct: false, apps: BTreeMap::new(), game_presets: BTreeMap::new(), kept: Vec::new(), added: Vec::new(), by_hand: false, daily: false, looked: 0, denoise_on: true, denoise: 0.5, mic_fx: MicFx::default(), window: WindowCfg::default() }
     }
 
     fn mine(&self, ch: usize, slot: usize, name: &str) -> Option<&Preset> {

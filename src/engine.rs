@@ -79,6 +79,16 @@ pub struct Shared {
     /// What the render thread really opened, not what was asked for.
     pub playing_to: Mutex<String>,
     pub gaps: AtomicU32,
+    /// The newest of those: process id, and how many frames were missing.
+    pub last_gaps: [AtomicU64; 8],
+    /// Times Windows said that it lost some of an app's sound before we got it.
+    pub torn: AtomicU32,
+    /// Periods the output played without us, because we came too late. Heard as a click or a short wobble.
+    pub skips: AtomicU32,
+    /// Longest since the log last looked, in 0.01 ms: between two wake-ups, and our own work in one.
+    pub slowest: [AtomicU32; 2],
+    /// Apps that came, went or changed channel.
+    pub swaps: AtomicU32,
     pub mic_gaps: AtomicU32,
     /// Empty while no stream mix is open.
     pub stream_to: Mutex<String>,
@@ -207,7 +217,7 @@ enum Rt {
     Add(Source),
     Move { pid: u32, ch: usize },
     Drop(u32),
-    Output { id: String, direct: bool },
+    Output { id: String, direct: bool, times: i64 },
     Stream(Option<rtrb::Producer<f32>>),
     /// Where to copy everything he hears, for the mic's echo canceller.
     Echo(crate::echo::Played),
@@ -315,10 +325,16 @@ pub(crate) fn start_capture(make: impl Fn() -> Res<AudioClient> + Send + 'static
             shared.solved("capture");
             let mut buf = vec![0u8; 48000 * 8];
             let mut sound = vec![0f32; 48000 * 2];
+            let mut first = true;
             while !flag.load(Relaxed) {
                 let _ = ev.wait_for_event(100);
                 while cap.get_next_packet_size()?.unwrap_or(0) > 0 {
                     let (n, info) = cap.read_from_device(&mut buf)?;
+                    // The first one always says so.
+                    if info.flags.data_discontinuity && !first && effect.is_none() {
+                        shared.torn.fetch_add(1, Relaxed);
+                    }
+                    first = false;
                     let sound = &mut sound[..n as usize * 2];
                     sound.iter_mut().zip(buf.as_chunks::<4>().0).for_each(|(s, b)| *s = f32::from_le_bytes(*b));
                     if let Some(f) = effect.as_mut() {
@@ -337,6 +353,36 @@ pub(crate) fn start_capture(make: impl Fn() -> Res<AudioClient> + Send + 'static
         });
     });
     (Capture { stop, alive, thread }, rx, newest)
+}
+
+/// This many late blocks within a minute, and direct mode takes longer blocks.
+const LATE_ENOUGH: u32 = 3;
+/// 4 x 3 ms: longer than any freeze measured on 2026-12-27.
+const MOST_TIMES: i64 = 4;
+/// Then it may try one step shorter again: the driver that froze the PC may be gone.
+const WEEK: u64 = 7 * 86400;
+
+/// What each output needed: block size in times the shortest, and when that was found, Unix seconds.
+type Needs = HashMap<String, (i64, u64)>;
+
+/// The block size to start with on this output.
+fn start_with(needs: &Needs, id: &str, now: u64) -> i64 {
+    let (times, when) = needs.get(id).copied().unwrap_or((1, now));
+    let times = times.clamp(1, MOST_TIMES);
+    if now.abs_diff(when) > WEEK { (times / 2).max(1) } else { times }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs())
+}
+
+fn needs_file() -> std::path::PathBuf {
+    policy::data_dir().join("outputs.json")
+}
+
+/// A missing or broken file only means learning it again.
+fn read_needs() -> Needs {
+    std::fs::read(needs_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
 fn pro_audio() {
@@ -364,25 +410,66 @@ struct Source {
     glide: f64,
     frac: f64,
     prev: [f32; 2],
+    /// Frames since it ran dry, 0 = it did not.
+    gone: usize,
 }
+
+/// Ends and starts a gap this softly, in frames: 2 ms.
+const FADE: usize = 96;
+/// An app without sound for this long has stopped. Shorter is a gap.
+const STOPPED: usize = 24000;
 
 impl Source {
     fn new(pid: u32, ch: usize, rx: rtrb::Consumer<f32>, newest: Arc<AtomicU64>) -> Self {
-        Self { pid, ch, rx, newest, before: 0.0, primed: false, margin: START_SLACK, learned: 48, windows: 0, low: usize::MAX, seen: 0, glide: 0.0, frac: 0.0, prev: [0.0; 2] }
+        Self { pid, ch, rx, newest, before: 0.0, primed: false, margin: START_SLACK, learned: 48, windows: 0, low: usize::MAX, seen: 0, glide: 0.0, frac: 0.0, prev: [0.0; 2], gone: 0 }
     }
 
     fn restart(&mut self) {
         self.primed = false;
         (self.low, self.seen, self.glide, self.frac) = (usize::MAX, 0, 0.0, 0.0);
+        self.gone = 0;
     }
 
-    /// Adds `n` frames into `out`. Returns true when the app's sound ran dry.
-    fn mix_into(&mut self, out: &mut [f32], n: usize) -> bool {
+    /// Too little left for a whole block: plays that, lets it fade, and waits. What is late usually comes all at once,
+    /// so the gap is only as long as what was really missing.
+    fn run_dry(&mut self, out: &mut [f32], n: usize, fill: usize) {
+        let mut at = 0;
+        if self.gone == 0 && fill >= n {
+            // Only the few frames extra for playing slower are not there yet. This block goes out as it is.
+            self.frac = 0.0;
+            at = n;
+        } else if self.gone == 0 {
+            if self.windows >= 2 {
+                // Running for a while and still ran dry: it needs more than we thought.
+                // In 3 ms steps: a PC that freezes for 10 ms must not take 20 gaps to learn that.
+                self.learned = (self.learned + 144).min(1440);
+            }
+            (self.windows, self.low, self.seen, self.glide, self.frac) = (0, usize::MAX, 0, 0.0, 0.0);
+            at = fill;
+        }
+        if let Ok(c) = self.rx.read_chunk(at * 2) {
+            for (i, s) in c.into_iter().enumerate() {
+                out[i] += s;
+                self.prev[i % 2] = s;
+            }
+        }
+        for o in out[at * 2..n * 2].chunks_exact_mut(2) {
+            let left = 1.0 - self.gone.min(FADE) as f32 / FADE as f32;
+            (o[0], o[1]) = (o[0] + self.prev[0] * left, o[1] + self.prev[1] * left);
+            self.gone += 1;
+        }
+        if self.gone >= STOPPED {
+            self.restart();
+        }
+    }
+
+    /// Adds `n` frames into `out`. Returns how many frames were missing, once a gap is over.
+    fn mix_into(&mut self, out: &mut [f32], n: usize) -> usize {
         const SPEED: f64 = 0.001;
         let fill = self.rx.slots() / 2;
         if !self.primed {
             if fill < n + self.margin {
-                return false;
+                return 0;
             }
             if let Ok(c) = self.rx.read_chunk((fill - n - self.margin) * 2) {
                 c.commit_all();
@@ -394,18 +481,15 @@ impl Source {
         let moving = self.glide != 0.0 || self.frac != 0.0;
         let need = if moving { n + 4 } else { n };
         if fill < need {
-            self.restart();
-            if self.windows >= 2 {
-                // Running for a while and still ran dry: it needs more than we thought.
-                self.learned = (self.learned + 48).min(1440);
-            }
-            self.windows = 0;
-            self.margin = self.margin.max(START_SLACK);
-            return true;
+            self.run_dry(out, n, fill);
+            return 0;
+        }
+        if self.gone > 0 {
+            return self.come_back(out, n, fill);
         }
         self.low = self.low.min(fill - n);
         self.seen += n;
-        let Ok(c) = self.rx.read_chunk(need * 2) else { return true };
+        let Ok(c) = self.rx.read_chunk(need * 2) else { return 0 };
         let (a, b) = c.as_slices();
         let at = |i: usize| if i < a.len() { a[i] } else { b[i - a.len()] };
         if !moving {
@@ -452,7 +536,32 @@ impl Source {
             }
             (self.low, self.seen) = (usize::MAX, 0);
         }
-        false
+        0
+    }
+
+    /// The first block after a gap. The old sound may still be fading while the new one comes in.
+    fn come_back(&mut self, out: &mut [f32], n: usize, fill: usize) -> usize {
+        // More came than we want to be behind: the gap is there anyway, so skip it now.
+        let (most, mut fill) = (self.learned.max(START_SLACK), fill);
+        if fill > n + most + START_SLACK
+            && let Ok(c) = self.rx.read_chunk((fill - n - most) * 2)
+        {
+            c.commit_all();
+            fill = n + most;
+        }
+        let missing = self.gone;
+        let Ok(c) = self.rx.read_chunk(n * 2) else { return 0 };
+        let old = self.prev;
+        for (i, s) in c.into_iter().enumerate() {
+            let (k, side) = (i / 2, i % 2);
+            let left = 1.0 - (self.gone + k).min(FADE) as f32 / FADE as f32;
+            out[i] += s * k.min(FADE) as f32 / FADE as f32 + old[side] * left;
+            self.prev[side] = s;
+        }
+        self.gone = 0;
+        // Not enough slack yet for what it seems to need: gather it by playing a hair slower.
+        self.glide = -(self.learned as f64 - (fill - n) as f64).max(0.0);
+        missing
     }
 }
 
@@ -475,6 +584,11 @@ struct Open {
 impl Open {
     /// `direct` skips Windows' mixer: less delay, but nothing else can play on the device.
     fn new(id: &str, direct: bool) -> Res<Open> {
+        Self::with_slack(id, direct, 1)
+    }
+
+    /// `times` the shortest block the device takes, in direct mode.
+    fn with_slack(id: &str, direct: bool, times: i64) -> Res<Open> {
         let dev = DeviceEnumerator::new()?.get_device(id)?;
         let mut client = dev.get_iaudioclient()?;
         let fmt = if direct {
@@ -482,7 +596,7 @@ impl Open {
             let f = WaveFormat::new(32, 24, SampleType::Int, 48000, 2, None);
             let (_, min) = client.get_device_period()?;
             // Intel HD Audio wants blocks of 128 bytes.
-            let period_hns = client.calculate_aligned_period_near(min, Some(128), &f)?;
+            let period_hns = client.calculate_aligned_period_near(min * times, Some(128), &f)?;
             client.initialize_client(&f, Direction::Render, StreamMode::EventsExclusive { period_hns }, None)?;
             f
         } else {
@@ -535,6 +649,107 @@ impl Open {
     }
 }
 
+/// Blocks the device had to play without us. It holds two: one playing, one waiting. So a wait of nearly two blocks
+/// is only close, not lost.
+fn lost(wait: f64, period: f64) -> u32 {
+    ((wait / period + 0.05).floor() as u32).saturating_sub(1)
+}
+
+/// In direct mode the device always has the same amount left when it wakes us. But every block that came too late
+/// moves its count against ours for good, and the delay we work with would run away.
+#[derive(Default)]
+struct Count {
+    seen: u32,
+    usual: f64,
+    /// By how many blocks it is off, and how often in a row it said so.
+    off: (i64, u32),
+}
+
+impl Count {
+    /// How many whole blocks `queue` is off, once that has lasted. Both in ms.
+    fn slipped(&mut self, queue: f64, period: f64) -> i64 {
+        self.seen = self.seen.saturating_add(1);
+        if self.seen <= 40 {
+            // Starting up. The newest ones count most.
+            self.usual = if self.seen == 1 { queue } else { self.usual + (queue - self.usual) * 0.2 };
+            return 0;
+        }
+        let blocks = ((queue - self.usual) / period).round() as i64;
+        self.off = if blocks == self.off.0 { (blocks, self.off.1 + 1) } else { (blocks, 1) };
+        if blocks == 0 || self.off.1 < 5 {
+            return 0;
+        }
+        self.off = (0, 0);
+        blocks
+    }
+}
+
+/// For `lateness`: the ways a thread can ask to be on time.
+fn on_time(how: &str) {
+    use windows::Win32::System::Threading::*;
+    if how.contains("eco") {
+        let s = PROCESS_POWER_THROTTLING_STATE { Version: 1, ControlMask: 5, StateMask: 0 };
+        let r = unsafe { SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &s as *const _ as *const _, size_of_val(&s) as u32) };
+        if let Err(e) = r { println!("power saving: {e}") }
+    }
+    if how.contains("top") {
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+    } else {
+        pro_audio();
+    }
+}
+
+/// Wakes every ms by a timer, no sound involved. How often it came more than 4 ms late, and the worst.
+fn bare_timer(how: &str, secs: f32) -> (usize, f64) {
+    use windows::Win32::System::Threading::*;
+    on_time(how);
+    let Ok(t) = (unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, 0x1F0003) }) else { return (0, -1.0) };
+    let (start, mut last, mut late, mut worst) = (Instant::now(), Instant::now(), 0, 0f64);
+    while start.elapsed().as_secs_f32() < secs {
+        let due = -10_000i64;
+        unsafe {
+            let _ = SetWaitableTimer(t, &due, 0, None, None, false);
+            WaitForSingleObject(t, 100);
+        }
+        let ms = last.elapsed().as_secs_f64() * 1e3;
+        last = Instant::now();
+        late += usize::from(ms > 5.0);
+        worst = worst.max(ms);
+    }
+    (late, worst)
+}
+
+/// Plays silence in direct mode, and says how often and how late it was woken.
+pub fn lateness(id: &str, secs: f32, times: i64, how: &str) -> Res<String> {
+    on_time(how);
+    let h = how.to_string();
+    let timer = thread::spawn(move || bare_timer(&h, secs));
+    let mut o = Open::with_slack(id, true, times)?;
+    let quiet = vec![0f32; MAX_BLOCK * 2];
+    let (start, mut last) = (Instant::now(), None::<(Instant, f64)>);
+    let (mut waits, mut up, mut down, mut first, mut period) = (Vec::new(), 0, 0, None, 0.0);
+    while start.elapsed().as_secs_f32() < secs {
+        let n = o.wait(PERIOD)?;
+        if n == 0 {
+            continue;
+        }
+        period = n as f64 / 48.0;
+        let (woke, queue) = (Instant::now(), o.queue_ms());
+        if let Some((then, had)) = last {
+            waits.push((woke - then).as_secs_f64() * 1e3);
+            let slip = ((queue - had) / period).round();
+            if slip > 0.0 { up += slip as i32 } else { down -= slip as i32 }
+        }
+        first.get_or_insert(queue);
+        last = Some((woke, queue));
+        o.write(&quiet[..n * 2])?;
+    }
+    let late = |x: f64| waits.iter().filter(|w| **w > period * x).count();
+    let worst = waits.iter().fold(0f64, |m, w| m.max(*w));
+    let (t_late, t_worst) = timer.join().unwrap_or_default();
+    Ok(format!("bare timer late {t_late:4} worst {t_worst:6.2} ms   |   {period:5.2} ms blocks   woken {:6}   over 1.5 blocks {:4}   over 2 blocks {:4}   worst {worst:6.2} ms   count slipped up {up} down {down}   queue {:.1} to {:.1} ms", waits.len(), late(1.5), late(2.0), first.unwrap_or(0.0), last.map_or(0.0, |l| l.1)))
+}
+
 fn render_thread(mut rx: rtrb::Consumer<Rt>, mut trash: rtrb::Producer<Source>, shared: Arc<Shared>) {
     let _ = initialize_mta();
     pro_audio();
@@ -549,8 +764,14 @@ fn render_thread(mut rx: rtrb::Consumer<Rt>, mut trash: rtrb::Producer<Source>, 
     let mut played: Option<crate::echo::Played> = None;
     let mut limiter: [Limiter; 2] = Default::default();
     let mut master = [0f32; 2];
+    // When it last woke, in direct mode.
+    let mut last: Option<Instant> = None;
+    let mut count = Count::default();
     loop {
         while let Ok(cmd) = rx.pop() {
+            if matches!(cmd, Rt::Add(_) | Rt::Move { .. } | Rt::Drop(_)) {
+                shared.swaps.fetch_add(1, Relaxed);
+            }
             match cmd {
                 Rt::Add(s) => sources.push(s),
                 Rt::Move { pid, ch } => sources.iter_mut().filter(|s| s.pid == pid).for_each(|s| s.ch = ch),
@@ -559,14 +780,15 @@ fn render_thread(mut rx: rtrb::Consumer<Rt>, mut trash: rtrb::Producer<Source>, 
                         let _ = trash.push(sources.swap_remove(i));
                     }
                 }
-                Rt::Output { id, direct } => {
+                Rt::Output { id, direct, times } => {
+                    (last, count) = (None, Count::default());
                     // Direct mode can't share a device with ourselves, so let go first.
                     if (direct || shared.direct.load(Relaxed))
                         && let Some(old) = out.take()
                     {
                         let _ = old.client.stop_stream();
                     }
-                    let opened = Open::new(&id, direct).or_else(|e| {
+                    let opened = Open::with_slack(&id, direct, times).or_else(|e| {
                         if !direct {
                             return Err(e);
                         }
@@ -621,14 +843,32 @@ fn render_thread(mut rx: rtrb::Consumer<Rt>, mut trash: rtrb::Producer<Source>, 
         cast[..n * 2].fill(0.0);
         let (mut worst, mut game) = (0f64, 0f64);
         let now = crate::probe::now_100ns();
-        let queue = o.queue_ms();
+        let mut queue = o.queue_ms();
+        let woke = Instant::now();
+        if o.direct.is_some() {
+            let period = n as f64 / 48.0;
+            if let Some(then) = last {
+                let wait = (woke - then).as_secs_f64() * 1e3;
+                shared.slowest[0].fetch_max((wait * 100.0) as u32, Relaxed);
+                shared.skips.fetch_add(lost(wait, period), Relaxed);
+            }
+            last = Some(woke);
+            let gone = count.slipped(queue, period);
+            o.written = o.written.saturating_add_signed(-gone * n as i64);
+            queue -= gone as f64 * period;
+        }
         let keys = (f32::from_bits(shared.keys.level.load(Relaxed)), shared.keys.muted.load(Relaxed), shared.keys.ours.load(Relaxed));
         let level = if keys.0 > 0.0 { keys.0 } else { 1.0 };
         for (ch, chain) in chains.iter_mut().enumerate() {
             bus[..n * 2].fill(0.0);
             for s in sources.iter_mut().filter(|s| s.ch == ch) {
-                if s.mix_into(&mut bus[..n * 2], n) {
-                    if ch == MIC { &shared.mic_gaps } else { &shared.gaps }.fetch_add(1, Relaxed);
+                let missing = s.mix_into(&mut bus[..n * 2], n);
+                if missing > 0 && ch == MIC {
+                    shared.mic_gaps.fetch_add(1, Relaxed);
+                } else if missing > 0 {
+                    let i = shared.gaps.load(Relaxed) as usize % shared.last_gaps.len();
+                    shared.last_gaps[i].store((s.pid as u64) << 32 | missing as u64, Relaxed);
+                    shared.gaps.fetch_add(1, Relaxed);
                 }
                 if s.primed && ch != MIC {
                     let heard = s.newest.load(Relaxed) as f64 - (s.rx.slots() / 2 + n) as f64 * 1e7 / 48000.0;
@@ -672,6 +912,7 @@ fn render_thread(mut rx: rtrb::Consumer<Rt>, mut trash: rtrb::Producer<Source>, 
         if let Err(e) = o.write(&mix[..n * 2]) {
             shared.fail("output", e);
         }
+        shared.slowest[1].fetch_max((woke.elapsed().as_secs_f64() * 1e5) as u32, Relaxed);
     }
 }
 
@@ -718,7 +959,7 @@ fn stream_thread(id: &str, src: &mut Source, stop: &AtomicBool, up: &AtomicBool,
             shared.stream_late.fetch_add(1, Relaxed);
         }
         buf[..n * 2].fill(0.0);
-        if src.mix_into(&mut buf[..n * 2], n) {
+        if src.mix_into(&mut buf[..n * 2], n) > 0 {
             shared.stream_gaps.fetch_add(1, Relaxed);
         }
         o.write(&buf[..n * 2])?;
@@ -930,12 +1171,18 @@ struct Control {
     /// When we last asked for it, and how often again because low latency was refused.
     asked: Instant,
     again: u32,
+    /// Direct mode's block, in times the shortest one. Grows when this PC wakes us too late, until we are restarted.
+    times: i64,
+    /// Late blocks when that was last looked at.
+    late: (Instant, u32),
     /// Counters as they were, for the last minute: when, what he hears, the mic side.
     gaps: std::collections::VecDeque<(Instant, [u32; 2])>,
     mic_blocks: u32,
     rounds: u32,
     /// The echo log: the last line written, and when.
     logged: (Instant, crate::echo::Report),
+    /// Skips, dry buffers and moves the sound log has already told.
+    heard: [u32; 4],
     started: Instant,
     /// The volume of the silent device that stands in for his speaker.
     knob: Option<IAudioEndpointVolume>,
@@ -958,7 +1205,7 @@ impl Control {
         let Some(id) = self.park[0].clone() else { return self.shared.fail("games", "Steam Streaming Speakers not found") };
         self.game.push(keep_awake(id.clone(), self.shared.clone()));
         let (cap, rx, newest) = start_capture(move || device_client(&id), None, true, self.shared.clone());
-        self.send(Rt::Add(Source::new(GAME_PID, GAME, rx, newest)));
+        self.add_app(Source::new(GAME_PID, GAME, rx, newest));
         self.game.push(cap);
         // Awake, the other lane's device hands over sound much sooner too.
         if let Some(id) = self.park[1].clone() {
@@ -978,8 +1225,16 @@ impl Control {
         let (cap, rx, newest) = start_capture(move || app_client(pid), None, false, self.shared.clone());
         let mut src = Source::new(pid, ch, rx, newest);
         src.before = APP_GRAB_LATE_MS;
-        self.send(Rt::Add(src));
+        self.add_app(src);
         Ok(Some(cap))
+    }
+
+    /// On a PC that is known to freeze, an app starts with the slack it would only learn through gaps.
+    fn add_app(&mut self, mut src: Source) {
+        if self.times > 1 {
+            src.learned = START_SLACK;
+        }
+        self.send(Rt::Add(src));
     }
 
     fn need_guard(&mut self) -> Res<()> {
@@ -1012,13 +1267,13 @@ impl Control {
             if let Some(o) = same_device(&outputs(), &self.out, &self.out_name) {
                 self.out = o.id.clone();
             }
-            self.send(Rt::Output { id: self.out.clone(), direct: self.direct });
+            self.send(Rt::Output { id: self.out.clone(), direct: self.direct, times: self.times });
         }
     }
 
     fn check_health(&mut self) {
         let sh = self.shared.clone();
-        let now = [sh.gaps.load(Relaxed), sh.mic_gaps.load(Relaxed) + sh.stream_gaps.load(Relaxed)];
+        let now = [sh.gaps.load(Relaxed) + sh.skips.load(Relaxed), sh.mic_gaps.load(Relaxed) + sh.stream_gaps.load(Relaxed)];
         self.gaps.push_back((Instant::now(), now));
         while self.gaps.front().is_some_and(|g| g.0.elapsed() > Duration::from_secs(60)) {
             self.gaps.pop_front();
@@ -1040,6 +1295,67 @@ impl Control {
         self.mic_blocks = blocks;
         drop(h);
         self.log_echo();
+        self.log_sound();
+        self.check_late();
+    }
+
+    /// Some PCs freeze every thread for up to 10 ms now and then: a driver, anti-cheat. Then the shortest block is
+    /// too short, whatever our priority. A longer one costs a few ms, broken sound costs more.
+    fn check_late(&mut self) {
+        let skips = self.shared.skips.load(Relaxed);
+        if !self.shared.direct.load(Relaxed) || self.asked.elapsed() < Duration::from_secs(4) {
+            // Opening a device is allowed to stumble.
+            self.late = (Instant::now(), skips);
+            return;
+        }
+        if skips.wrapping_sub(self.late.1) >= LATE_ENOUGH && self.times < MOST_TIMES {
+            self.times *= 2;
+            self.asked = Instant::now();
+            let mut needs = read_needs();
+            needs.insert(self.out.clone(), (self.times, now_secs()));
+            if let Ok(b) = serde_json::to_vec(&needs) {
+                let _ = std::fs::write(needs_file(), b);
+            }
+            self.append("sound", &format!("too many late blocks, now {} times the shortest\n", self.times));
+            self.send(Rt::Output { id: self.out.clone(), direct: true, times: self.times });
+        } else if self.late.0.elapsed() > Duration::from_secs(60) {
+            self.late = (Instant::now(), skips);
+        }
+    }
+
+    /// One line for every look that found something he could have heard. Numbers only.
+    fn log_sound(&mut self) {
+        let sh = &self.shared;
+        let now = [&sh.skips, &sh.gaps, &sh.swaps, &sh.torn].map(|c| c.load(Relaxed));
+        let [wait, work] = [0, 1].map(|i| sh.slowest[i].swap(0, Relaxed) as f32 / 100.0);
+        let new: [u32; 4] = std::array::from_fn(|i| now[i].wrapping_sub(self.heard[i]));
+        self.heard = now;
+        if new == [0; 4] {
+            return;
+        }
+        let who = |i: u32| {
+            let g = sh.last_gaps[i as usize % sh.last_gaps.len()].load(Relaxed);
+            let pid = (g >> 32) as u32;
+            let name = if pid == GAME_PID { "the game lane".into() } else { self.live.get(&pid).map_or_else(|| pid.to_string(), |l| pretty(&l.0)) };
+            format!("  {name} {:.1} ms", (g & 0xffff_ffff) as f32 / 48.0)
+        };
+        let whose: String = (now[1].wrapping_sub(new[1].min(sh.last_gaps.len() as u32))..now[1]).map(who).collect();
+        let up = self.started.elapsed().as_secs();
+        self.append("sound", &format!(
+            "{:>4}:{:02}:{:02}  output skipped {:3}  ran dry {:3}  apps moved {:3}  torn {:3}  longest wait {wait:6.2} ms  longest work {work:6.2} ms  queued {:6.1} ms  direct {}{whose}\n",
+            up / 3600, up / 60 % 60, up % 60, new[0], new[1], new[2], new[3], sh.delay_out.load(Relaxed) as f32 / 10.0, sh.direct.load(Relaxed)
+        ));
+    }
+
+    fn append(&self, name: &str, line: &str) {
+        let path = policy::data_dir().join(format!("{name}.log"));
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 2_000_000) {
+            let _ = std::fs::rename(&path, policy::data_dir().join(format!("{name}.old.log")));
+        }
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = f.write_all(line.as_bytes());
+        }
     }
 
     /// One line every 10 s while the mic is on, numbers only, so a failure hours later leaves evidence.
@@ -1049,19 +1365,12 @@ impl Control {
             return;
         }
         self.logged = (Instant::now(), r);
-        let path = policy::data_dir().join("echo.log");
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 2_000_000) {
-            let _ = std::fs::rename(&path, policy::data_dir().join("echo.old.log"));
-        }
         let up = self.started.elapsed().as_secs();
         let line = format!(
             "{:>4}:{:02}:{:02}  played {:6.1}  mic {:6.1}  subtracted {:6.1}  cleaned {:6.1}  ahead {:6.1} ms  clock {:5.0} ppm  shifts {}  restarts {}  output {}\n",
             up / 3600, up / 60 % 60, up % 60, r.played, r.mic, r.left, r.out, r.ahead_ms, r.ppm, r.shifts, r.restarts, self.shared.playing_to.lock().unwrap()
         );
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = f.write_all(line.as_bytes());
-        }
+        self.append("echo", &line);
     }
 
     /// Being the default speaker is only right while we place every app and can really be heard.
@@ -1377,7 +1686,7 @@ impl Engine {
             let find = |n: &str| crate::probe::find(n, Direction::Render).ok().and_then(|d| d.get_id().ok());
             let others = std::env::var("SIPHON_OTHERS").map_or_else(|_| silent_others().map(|o| o.id.clone()), |n| find(&n));
             let park = [find(SILENT_DEVICE), others];
-            let mut c = Control { shared: sh, rt, park, game: Vec::new(), wanted: HashMap::new(), auto: false, guessed: Vec::new(), refused: Vec::new(), live: HashMap::new(), astray: HashMap::new(), guard: None, out: String::new(), out_name: String::new(), direct: false, asked: Instant::now(), again: 0, gaps: Default::default(), mic_blocks: 0, rounds: 0, logged: (Instant::now(), Default::default()), started: Instant::now(), knob: None, pulled: Vec::new(), mic: None, stream: None };
+            let mut c = Control { shared: sh, rt, park, game: Vec::new(), wanted: HashMap::new(), auto: false, guessed: Vec::new(), refused: Vec::new(), live: HashMap::new(), astray: HashMap::new(), guard: None, out: String::new(), out_name: String::new(), direct: false, asked: Instant::now(), again: 0, gaps: Default::default(), mic_blocks: 0, rounds: 0, logged: (Instant::now(), Default::default()), heard: [0; 4], times: 1, late: (Instant::now(), 0), started: Instant::now(), knob: None, pulled: Vec::new(), mic: None, stream: None };
             c.knob = c.park[0].as_ref().and_then(|id| policy::volume_of(id).ok());
             c.open_game_lane();
             let mut last = Instant::now() - Duration::from_secs(9);
@@ -1386,7 +1695,8 @@ impl Engine {
                 match rx.recv_timeout(Duration::from_millis(60)) {
                     Ok(Ctl::Output { id, direct }) => {
                         (c.out, c.direct, c.asked, c.again) = (id.clone(), direct, Instant::now(), 0);
-                        c.send(Rt::Output { id, direct });
+                        c.times = start_with(&read_needs(), &id, now_secs());
+                        c.send(Rt::Output { id, direct, times: c.times });
                     }
                     Ok(Ctl::Stream(o)) => c.set_stream(Some(o)),
                     Ok(Ctl::Mic(id)) => c.set_mic(Some(id)),
@@ -1490,6 +1800,84 @@ mod tests {
         assert_eq!(find("5", "Acer ET241Y (2- NVIDIA High Definition Audio)"), Some("9"));
         assert_eq!(find("5", "Speakers (USB Headset)"), None);
         assert_eq!(find("5", ""), None);
+    }
+
+    /// Once, an app's sound is 2 ms short when it is needed, and there a moment later. 12 ms blocks.
+    #[test]
+    fn a_hiccup_is_no_longer_than_what_was_missing() {
+        let (mut tx, rx) = rtrb::RingBuffer::<f32>::new(48000);
+        let mut src = Source::new(1, 2, rx, Default::default());
+        let (mut quiet, mut jump, mut before) = (0, 0f32, None);
+        let mut made = 0usize;
+        for i in 0..400 {
+            // Whatever slack it had by then is used up too.
+            let there = if i == 300 { (576 - 96usize).saturating_sub(src.rx.slots() / 2) } else { (i + 1) * 576 + 480 - made };
+            for _ in 0..there {
+                let s = 0.5 + 0.2 * (made as f32 * 0.02).sin();
+                made += 1;
+                let _ = tx.push(s).and_then(|_| tx.push(s));
+            }
+            let mut out = [0f32; 1152];
+            src.mix_into(&mut out, 576);
+            for s in out.iter().step_by(2).filter(|_| i > 20) {
+                quiet += usize::from(s.abs() < 0.25);
+                jump = jump.max((s - before.unwrap_or(*s)).abs());
+                before = Some(*s);
+            }
+        }
+        assert!(quiet > 0 && quiet < 240, "{:.1} ms silent", quiet as f32 / 48.0);
+        assert!(jump < 0.03, "cut off hard: {jump}");
+    }
+
+    /// Every 6 s the PC stands still for 15 ms. Sound comes in 10 ms pieces, goes out in 12 ms blocks.
+    #[test]
+    fn learns_to_live_with_a_pc_that_freezes() {
+        let (mut tx, rx) = rtrb::RingBuffer::<f32>::new(48000);
+        let mut src = Source::new(1, 2, rx, Default::default());
+        let (mut sent, mut gaps) = (0usize, Vec::new());
+        for i in 0..10_000usize {
+            let now = (i + 1) * 576 + 480;
+            let late = if i % 500 == 499 { 720 } else { 0 };
+            while sent + 480 <= now - late {
+                sent += 480;
+                (0..960).for_each(|_| _ = tx.push(0.1));
+            }
+            let missing = src.mix_into(&mut [0.0; 1152], 576);
+            if missing > 0 {
+                gaps.push((i, missing));
+            }
+        }
+        let late = gaps.iter().filter(|g| g.0 > 5000).count();
+        assert!(gaps.len() <= 8 && late == 0 && gaps.iter().all(|g| g.1 <= 1152), "{gaps:?}");
+        assert!(src.rx.slots() / 2 < 2400, "{} ms behind", src.rx.slots() / 96);
+    }
+
+    #[test]
+    fn remembers_what_an_output_needs_but_not_forever() {
+        let needs: Needs = [("hdmi".to_string(), (4, 1_000_000)), ("odd".to_string(), (99, 1_000_000))].into();
+        assert_eq!(start_with(&needs, "hdmi", 1_000_000 + 3600), 4);
+        assert_eq!(start_with(&needs, "hdmi", 1_000_000 + WEEK + 1), 2);
+        assert_eq!(start_with(&needs, "usb", 1_000_000), 1);
+        assert_eq!(start_with(&needs, "odd", 1_000_000), MOST_TIMES);
+    }
+
+    #[test]
+    fn only_a_wait_of_two_blocks_loses_one() {
+        let waits = [(3.0, 3.0), (5.6, 3.0), (6.1, 3.0), (9.35, 3.0), (10.69, 6.0), (21.02, 12.0), (24.5, 12.0)];
+        assert_eq!(waits.map(|(w, p)| lost(w, p)), [0, 0, 1, 2, 0, 0, 1]);
+    }
+
+    #[test]
+    fn late_blocks_do_not_make_the_delay_run_away() {
+        let (mut c, mut extra, mut worst) = (Count::default(), 0.0, 0f64);
+        for i in 0..20_100 {
+            // Every 400th wake-up the device loses a block, and now and then one time stamp is nonsense.
+            extra += if i % 400 == 399 { 3.0 } else { 0.0 };
+            let queue = 2.0 + (i % 7) as f64 * 0.1 + extra + if i % 333 == 0 { 9.0 } else { 0.0 };
+            extra -= c.slipped(queue, 3.0) as f64 * 3.0;
+            worst = worst.max(extra);
+        }
+        assert!(extra.abs() < 0.1 && worst < 3.1, "{extra} {worst}");
     }
 
     #[test]

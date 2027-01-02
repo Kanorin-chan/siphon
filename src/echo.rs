@@ -15,6 +15,8 @@ const FRAME: f64 = 1e7 / 48000.0;
 const SPARE: f64 = 96.0;
 /// Seconds of played sound it can look back on: 1.4.
 const KEEP: usize = 1 << 16;
+/// Half a second.
+const TOO_OLD: f64 = 24000.0;
 
 /// The output thread's end.
 pub struct Played {
@@ -181,6 +183,11 @@ impl Echo {
                     (self.ahead, self.late) = (self.ahead - N as f64, 0.0);
                     self.own.one_block_later();
                     self.sums.shifts += 1;
+                }
+                // No speaker is that late. The clock correction ran away while it had nothing to learn from.
+                if self.got as f64 - (at + self.ahead - self.slide) > TOO_OLD {
+                    self.own.forget();
+                    (self.at, self.speed) = (Place::default(), 0.0);
                 }
                 self.look(at + self.ahead - self.slide)
             };
@@ -379,6 +386,23 @@ mod tests {
         assert!(restarts(&|_, o| o * 0.0138) >= 1);
         // Him talking, louder than the music.
         assert_eq!(restarts(&|s, o| s * 0.25 + o * 0.2), 1);
+    }
+
+    /// After days of running it looked for sound that was long gone, and heard nothing ever again.
+    #[test]
+    fn never_looks_for_sound_that_is_long_gone() {
+        let (mut out, mut ear) = pair();
+        let send = |out: &mut Played, i: usize| out.play(&[0.1; N * 2], 1e12 + i as f64 * 1e5);
+        send(&mut out, 0);
+        let mut heard = Vec::new();
+        for i in 0..3000 {
+            send(&mut out, i + 1);
+            // What 62 millionths add up to in seven hours.
+            if i == 200 { ear.slide = 72000.0 }
+            ear.run(&mut [0.0; N * 2], 1e12 + i as f64 * 1e5, true);
+            if i % 500 == 499 { heard.push(ear.report().played) }
+        }
+        assert!(*heard.last().unwrap() > -30.0, "{heard:?}");
     }
 
     #[test]

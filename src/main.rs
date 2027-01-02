@@ -12,6 +12,7 @@ mod policy;
 mod probe;
 mod tray;
 mod ui;
+mod update;
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -46,6 +47,11 @@ fn main() {
         "talk" => probe::talk(s(1), f(2, 30.0), s(3)),
         "chain" => probe::chain(&a[1..].iter().map(String::as_str).collect::<Vec<_>>()),
         "loud" => probe::loud(s(1)),
+        "ear" => probe::ear(f(1, 0.0) as u32, s(2), f(3, 60.0), s(4)),
+        "clock" => probe::clock(s(1), f(2, 50.0)),
+        "slip" => probe::slip(f(1, 0.0) as u32, s(2), f(3, 90.0)),
+        "late" => probe::late(s(1), f(2, 20.0), f(3, 1.0) as i64, s(4)),
+        "pump" => probe::pump(f(1, 0.0) as u32, f(2, 20.0), &a[3..].iter().map(String::as_str).collect::<Vec<_>>()),
         "lanes" => probe::lanes(s(1), &a[2..].iter().map(String::as_str).collect::<Vec<_>>()),
         "defaults" => probe::defaults(s(1), s(2)),
         "games" => probe::games(),
@@ -67,6 +73,16 @@ fn main() {
         "routes" => probe::routes(s(1).parse().unwrap_or(0)),
         "shot" => window(Some((s(1).into(), s(2).into())), false, s(3)),
         "install" => install(),
+        "after-update" => {
+            update::after(s(1).parse().unwrap_or(0), s(2).as_ref());
+            Ok(())
+        }
+        #[cfg(debug_assertions)]
+        "update-try" => update::try_out(s(1)),
+        #[cfg(debug_assertions)]
+        "newkey" => update::new_key(s(1)),
+        #[cfg(debug_assertions)]
+        "sign" => update::sign(s(1), s(2), s(3), s(4)),
         "ico" => std::fs::write(s(1), tray::ico_file()).map_err(Into::into),
         "--tray" => window(None, true, ""),
         _ => window(None, false, ""),
@@ -86,7 +102,7 @@ fn install() -> Result<(), Box<dyn std::error::Error>> {
     if to.exists() {
         let old = dir.join("siphon.old.exe");
         let _ = std::fs::remove_file(&old);
-        std::fs::rename(&to, &old)?;
+        update::rename(&to, &old)?;
     }
     std::fs::copy(std::env::current_exe()?, &to)?;
     let run = format!("\"{}\" --tray", to.display());

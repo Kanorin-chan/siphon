@@ -1,5 +1,6 @@
 //! The window, drawn by hand. Plain on purpose: flat panels, quiet text, and colour only where it says which
 //! channel something belongs to. The one gradient is in the things that show sound: meters and the EQ curve.
+use crate::update;
 use std::sync::atomic::Ordering::Relaxed;
 
 use eframe::egui::{self, Ui as Eui, emath::GuiRounding, epaint::{PathShape, PathStroke}, *};
@@ -88,6 +89,9 @@ pub struct Window {
     checklist: bool,
     found: Vec<check::Group>,
     looked: std::time::Instant,
+    update: update::Progress,
+    /// When the window opened. `None` once the new version has said that it runs.
+    fresh: Option<std::time::Instant>,
     levels: [[f32; 2]; MIX + 1],
     /// What the gate hears, in dB, falling slowly enough to read.
     gate_level: f32,
@@ -300,7 +304,8 @@ fn fader(ui: &Eui, x: f32, y: Rangef, id: &str, v: &mut f32, t: Meter) -> bool {
         *v = 1.0;
     }
     let p = ui.painter();
-    let full = Rect::from_x_y_ranges(x - 3.0..=x + 3.0, y);
+    // Ends under the middle of the handle, so nothing sticks out past it at 0 or 100%.
+    let full = Rect::from_x_y_ranges(x - 3.0..=x + 3.0, top..=bot);
     p.rect_filled(full, 3.0, WELL);
     if t.level > 0.0005 {
         let h = egui::remap_clamp(20.0 * t.level.log10(), -60.0..=0.0, 0.0..=1.0) * full.height();
@@ -550,7 +555,7 @@ impl Window {
         let page = if shot.as_ref().is_some_and(|s| s.0 == "speaker") { Page::Chan(MEDIA) } else { page };
         let flipped = shot.as_ref().is_some_and(|s| s.0 == "pick" || s.0 == "choose" || s.0 == "lowlat");
         let shot = shot.map(|s| (s.1, 0));
-        let w = Self { engine, cfg, lib, outputs, inputs, virtual_mics, flipped, page, band: 2, search: None, checklist, found: Vec::new(), looked: std::time::Instant::now(), levels: [[0.0; 2]; MIX + 1], gate_level: GATE_LO, shot, dirty: false, seen_games: Vec::new(), tray, tray_state, quitting: false, demo, resized: None, hide_frames: if hidden { 4 } else { 0 }, spots: Default::default(), script };
+        let w = Self { engine, cfg, lib, outputs, inputs, virtual_mics, flipped, page, band: 2, search: None, checklist, found: Vec::new(), looked: std::time::Instant::now(), update: Default::default(), fresh: Some(std::time::Instant::now()), levels: [[0.0; 2]; MIX + 1], gate_level: GATE_LO, shot, dirty: false, seen_games: Vec::new(), tray, tray_state, quitting: false, demo, resized: None, hide_frames: if hidden { 4 } else { 0 }, spots: Default::default(), script };
         w.push();
         w.engine.send(Ctl::Output { id: w.cfg.outs[w.cfg.active].id.clone(), direct: w.cfg.direct });
         w.send_mix();
@@ -680,8 +685,13 @@ impl Window {
         let menu = Rect::from_center_size(pos2(r.right() - PAD - 17.0, y), vec2(34.0, 34.0));
         let (worst, faults) = check::sum(&self.found);
         let tip = match faults { 0 => "Self check: everything works".into(), 1 => "Self check: 1 thing to look at".into(), n => format!("Self check: {n} things to look at") };
+        let newer = matches!(*self.update.lock().unwrap(), update::Step::Found(_));
+        let tip = if newer { format!("{tip}\nA new version is ready") } else { tip };
         if icon_button(ui, menu, "menu", ico::PULSE, MUTED, false, &tip).clicked() {
             self.checklist = !self.checklist;
+        }
+        if newer && worst < State::Warn {
+            p.circle(menu.right_top() + vec2(-6.0, 6.0), 4.5, GOOD, Stroke::new(2.0, GROUND));
         }
         if worst >= State::Warn {
             p.circle(menu.right_top() + vec2(-6.0, 6.0), 4.5, if worst == State::Bad { ALERT } else { WHEAT }, Stroke::new(2.0, GROUND));
@@ -1510,10 +1520,86 @@ impl Window {
                     }
                     ui.add_space(10.0);
                 }
+                self.updates(ui, WIDE);
             });
         });
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             self.checklist = false;
+        }
+    }
+
+    /// The last part of the self check: which version this is, and a newer one.
+    fn updates(&mut self, ui: &mut Eui, wide: f32) {
+        use update::Step;
+        let step = self.update.lock().unwrap().clone();
+        let (line, _) = ui.allocate_exact_size(vec2(wide, 34.0), Sense::hover());
+        let p = ui.painter().clone();
+        txt(&p, line.left_center(), Align2::LEFT_CENTER, format!("Version {}", update::VERSION), 13.0, "semi", WHITE);
+        let button = match &step {
+            Step::Found(n) => Some(format!("Update to {}", n.version)),
+            Step::Looking | Step::Loading(_) | Step::Swapped => None,
+            _ => Some("Check for updates".into()),
+        };
+        if let Some(name) = button {
+            let w = text_width(&p, &name, font(12.5, "semi")) + 24.0;
+            let b = Rect::from_min_size(pos2(line.right() - w, line.center().y - 13.0), vec2(w, 26.0));
+            let resp = ui.interact(b, ui.id().with("update"), Sense::click());
+            let found = matches!(step, Step::Found(_));
+            p.rect_filled(b, INNER, match (found, resp.hovered()) { (true, true) => WHITE, (true, false) => GOOD, (false, true) => HOVER, _ => CARD });
+            txt(&p, b.center(), Align2::CENTER_CENTER, &name, 12.5, "semi", if found { INK } else { TEXT });
+            let ctx = ui.ctx().clone();
+            let repaint = move || ctx.request_repaint();
+            if resp.clicked() && !self.demo {
+                match &step {
+                    Step::Found(n) => update::start_load(&self.update, n.clone(), repaint),
+                    _ => update::start_look(&self.update, repaint),
+                }
+            }
+        }
+        let (says, col) = match &step {
+            Step::Idle => (String::new(), FAINT),
+            Step::Looking => ("Looking on GitHub...".into(), MUTED),
+            Step::Newest => ("You have the newest version.".into(), GOOD),
+            Step::Found(_) => ("Your sound stops for a few seconds.".into(), MUTED),
+            Step::Loading(x) => (format!("Downloading, {:.0}%", x * 100.0), MUTED),
+            Step::Swapped => ("Restarting...".into(), MUTED),
+            Step::Failed(e) => (e.clone(), WHEAT),
+        };
+        if !says.is_empty() {
+            let (l, resp) = ui.allocate_exact_size(vec2(wide, 22.0), Sense::hover());
+            txt(&p, l.left_center(), Align2::LEFT_CENTER, fit(&p, &says, font(12.0, "med"), wide), 12.0, "med", col);
+            resp.on_hover_text(says);
+        }
+        let (l, _) = ui.allocate_exact_size(vec2(wide, 30.0), Sense::hover());
+        txt(&p, l.left_center(), Align2::LEFT_CENTER, "Look for updates once a day", 12.5, "med", TEXT);
+        let mut on = self.cfg.daily;
+        toggle(ui, Rect::from_min_size(pos2(l.right() - 39.0, l.center().y - 10.5), vec2(39.0, 21.0)), "daily", &mut on, MASTER, true);
+        if on != self.cfg.daily {
+            (self.cfg.daily, self.dirty) = (on, true);
+        }
+    }
+
+    /// Works while the window is hidden too.
+    fn keep_updated(&mut self, ctx: &Context) {
+        if self.shot.is_some() {
+            return;
+        }
+        if self.fresh.is_some_and(|t| t.elapsed().as_secs() >= 5) {
+            self.fresh = None;
+            update::runs_well();
+        }
+        let step = self.update.lock().unwrap().clone();
+        if step == update::Step::Swapped && !self.quitting {
+            self.quitting = true;
+            crate::tray::show_window();
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+        let idle = matches!(step, update::Step::Idle | update::Step::Newest | update::Step::Failed(_));
+        if self.cfg.daily && self.fresh.is_none() && idle && now.abs_diff(self.cfg.looked) > 86400 {
+            (self.cfg.looked, self.dirty) = (now, true);
+            let ctx = ctx.clone();
+            update::start_look(&self.update, move || ctx.request_repaint());
         }
     }
 
@@ -1593,6 +1679,7 @@ impl eframe::App for Window {
             }
         }
         self.follow_games();
+        self.keep_updated(ctx);
         self.remember_size(ctx);
         if self.dirty && self.shot.is_none() && !ctx.input(|i| i.pointer.any_down()) {
             self.cfg.save();

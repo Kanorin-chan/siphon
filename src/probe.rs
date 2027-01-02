@@ -1602,6 +1602,346 @@ pub fn loud(mic: &str) -> Res<()> {
     Ok(())
 }
 
+/// Is direct mode woken in time on this device, with blocks of `times` the shortest? Silent.
+pub fn late(out: &str, secs: f32, times: i64, how: &str) -> Res<()> {
+    let id = find(out, Direction::Render)?.get_id()?;
+    println!("{}", crate::engine::lateness(&id, secs, times, how).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+/// The delay from `a` to `m`, in ms, for 4 s around each `hop` of 2 s, and how clear it is. Skipped sound changes it
+/// for good.
+fn delays(a: &[f32], m: &[f32]) -> Vec<(usize, f32, f32)> {
+    use realfft::num_complex::Complex32;
+    const WIN: usize = 1 << 15;
+    let mut plan = realfft::RealFftPlanner::<f32>::new();
+    let (fwd, back) = (plan.plan_fft_forward(WIN * 2), plan.plan_fft_inverse(WIN * 2));
+    let spec = |v: &[f32]| {
+        let (mut x, mut y) = (vec![0f32; WIN * 2], fwd.make_output_vec());
+        x[..v.len()].copy_from_slice(v);
+        let _ = fwd.process(&mut x, &mut y);
+        y
+    };
+    let part: Vec<Vec<Complex32>> = (0..a.len().saturating_sub(WIN * 2) / 24000).map(|k| {
+        let (x, y) = (spec(&a[k * 24000..k * 24000 + WIN]), spec(&m[k * 24000..k * 24000 + WIN * 2]));
+        x.iter().zip(&y).enumerate().map(|(i, (x, y))| {
+            let (z, hz) = (x.conj() * y, i as f32 * 48000.0 / (WIN * 2) as f32);
+            if (300.0..8000.0).contains(&hz) { z / (z.norm() + 1e-9) } else { Complex32::default() }
+        }).collect()
+    }).collect();
+    (0..part.len().saturating_sub(7)).step_by(4).map(|k| {
+        let mut sum = fwd.make_output_vec();
+        part[k..k + 8].iter().for_each(|p| sum.iter_mut().zip(p).for_each(|(s, v)| *s += v));
+        let mut r = back.make_output_vec();
+        let _ = back.process(&mut sum, &mut r);
+        let best = (0..WIN).max_by(|i, j| r[*i].abs().total_cmp(&r[*j].abs())).unwrap();
+        let noise = (r[..WIN].iter().map(|v| v * v).sum::<f32>() / WIN as f32).sqrt();
+        ((k + 4) * 24000, best as f32 / 48.0, r[best].abs() / noise.max(1e-9))
+    }).collect()
+}
+
+/// Loudness of the high part of a sound, where a room rings least, in dB per 5 ms.
+fn high_part(r: &[(f64, f32)], t0: f64, steps: usize) -> Vec<f32> {
+    let (mut low, mut sum) = ([0f32; 2], vec![(0f32, 0u32); steps]);
+    for (t, s) in r {
+        low[0] += (s - low[0]) * 0.23;
+        let a = s - low[0];
+        low[1] += (a - low[1]) * 0.23;
+        let b = a - low[1];
+        let i = (t - t0) / 50_000.0;
+        if i >= 0.0 && (i as usize) < steps {
+            sum[i as usize].0 += b * b;
+            sum[i as usize].1 += 1;
+        }
+    }
+    sum.iter().map(|(p, n)| 10.0 * (p / (*n).max(1) as f32 + 1e-12).log10()).collect()
+}
+
+/// Collects one sound without a break, the last half minute of it.
+fn keep_on(from: Option<u32>, id: String) -> std::sync::Arc<std::sync::Mutex<Vec<(f64, f32)>>> {
+    let all: std::sync::Arc<std::sync::Mutex<Vec<(f64, f32)>>> = Default::default();
+    let to = all.clone();
+    thread::spawn(move || {
+        let _ = initialize_mta();
+        let go = || -> Res<()> {
+            let mut c = match from {
+                Some(pid) => AudioClient::new_application_loopback_client(pid, true)?,
+                None => DeviceEnumerator::new()?.get_device(&id)?.get_iaudioclient()?,
+            };
+            c.initialize_client(&fmt48(), Direction::Capture, StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 }, None)?;
+            let (ev, cap) = (c.set_get_eventhandle()?, c.get_audiocaptureclient()?);
+            c.start_stream()?;
+            let mut buf = vec![0u8; 48000 * 8];
+            loop {
+                let _ = ev.wait_for_event(100);
+                while cap.get_next_packet_size()?.unwrap_or(0) > 0 {
+                    let (n, info) = cap.read_from_device(&mut buf)?;
+                    let mut v = to.lock().unwrap();
+                    for i in 0..n as usize {
+                        let one = |k: usize| -> Res<f32> { Ok(f32::from_le_bytes(buf[i * 8 + k..i * 8 + k + 4].try_into()?)) };
+                        v.push((info.timestamp as f64 + i as f64 * 1e7 / 48000.0, (one(0)? + one(4)?) * 0.5));
+                    }
+                    let old = v.len().saturating_sub(48000 * 30);
+                    if old > 48000 {
+                        v.drain(..old);
+                    }
+                }
+            }
+        };
+        if let Err(e) = go() {
+            eprintln!("{e}")
+        }
+    });
+    all
+}
+
+/// Listens without a break: does the speaker go quiet while the app plays on? One line per find, and one a minute.
+/// Only times and loudness are written, never sound.
+pub fn ear(pid: u32, mic: &str, minutes: f32, log: &str) -> Res<()> {
+    use std::io::Write;
+    let id = find(mic, Direction::Capture)?.get_id()?;
+    let (app, ear) = (keep_on(Some(pid), String::new()), keep_on(None, id));
+    // UTC+8, only for the log.
+    let wall = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() + 8.0 * 3600.0;
+    let clock = |t: f64| {
+        let s = t.rem_euclid(86400.0);
+        format!("{:02}:{:02}:{:04.1}", s as u32 / 3600, s as u32 / 60 % 60, s % 60.0)
+    };
+    let (start, mut told, mut holed, mut lines) = (std::time::Instant::now(), 0f64, 0f64, 0);
+    let (mut curve, mut timed) = ([0f64; 2], 0f64);
+    while start.elapsed().as_secs_f32() < minutes * 60.0 {
+        thread::sleep(Duration::from_secs(10));
+        let (a, m) = (app.lock().unwrap().clone(), ear.lock().unwrap().clone());
+        if a.len() < 48000 * 20 || m.len() < 48000 * 20 {
+            continue;
+        }
+        let (qpc, now) = (now_100ns(), wall());
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
+        // Both loudness curves, 10 ms a step: seconds of the day, which one, dB.
+        let mut all = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(format!("{log}.csv"))?);
+        for (k, v) in [&a, &m].into_iter().enumerate() {
+            for part in v.chunks_exact(480).filter(|p| p[0].0 > curve[k]) {
+                let p = part.iter().map(|s| s.1 * s.1).sum::<f32>() / 480.0;
+                writeln!(all, "{:.2},{k},{:.1}", (now - (qpc - part[0].0) / 1e7).rem_euclid(86400.0), 10.0 * (p + 1e-12).log10())?;
+            }
+            curve[k] = v[v.len() / 480 * 480 - 1].0;
+        }
+        // Nothing at all for a moment, in the middle of loud sound: the app did not deliver in time.
+        let mut run = 0;
+        for (i, s) in a.iter().enumerate() {
+            if s.1.abs() < 1e-7 {
+                run += 1;
+                continue;
+            }
+            if (96..48000).contains(&run) && i > run + 480 && i + 480 < a.len() {
+                let (before, after) = (peak(&a[i - run - 480..i - run]), peak(&a[i..i + 480]));
+                let at = now - (qpc - s.0) / 1e7;
+                if before > 0.01 && after > 0.01 && at > holed {
+                    // Does it go on where it stopped? The step across the hole against a usual step.
+                    let step = (i..i + 240).map(|k| (a[k + 1].1 - a[k].1).abs()).sum::<f32>() / 240.0;
+                    let over = (s.1 - a[i - run - 1].1).abs() / step.max(1e-6);
+                    writeln!(f, "{} HOLE of {:.1} ms in the app's own sound, step across it {over:.1} x usual", clock(at), run as f32 / 48.0)?;
+                    holed = at;
+                }
+            }
+            run = 0;
+        }
+        let t0 = a[0].0.max(m[0].0);
+        let even = |r: &[(f64, f32)]| {
+            let mut v = vec![0f32; 48000 * 30];
+            for (t, s) in r {
+                let i = ((t - t0) / 1e7 * 48000.0).round();
+                if i >= 0.0 && (i as usize) < v.len() {
+                    v[i as usize] = *s;
+                }
+            }
+            v
+        };
+        let mut all = std::fs::OpenOptions::new().create(true).append(true).open(format!("{log}.lag"))?;
+        for (at, ms, clear) in delays(&even(&a), &even(&m)) {
+            let t = t0 + at as f64 / 48000.0 * 1e7;
+            if t > timed + 1.9e7 {
+                writeln!(all, "{},{ms:.2},{clear:.1}", clock(now - (qpc - t) / 1e7))?;
+                timed = t;
+            }
+        }
+        let steps = ((a[a.len() - 1].0.min(m[m.len() - 1].0) - t0) / 50_000.0) as usize;
+        if steps < 2000 {
+            continue;
+        }
+        let (a, m) = (high_part(&a, t0, steps), high_part(&m, t0, steps));
+        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+        // Where the two loudness curves fit best, 0 to 500 ms.
+        let n = steps - 100;
+        let fit = |lag: usize| {
+            let (x, y) = (&a[..n], &m[lag..lag + n]);
+            let (mx, my) = (mean(x), mean(y));
+            let (mut xy, mut xx, mut yy) = (0.0, 0.0, 0.0);
+            for (x, y) in x.iter().zip(y) {
+                (xy, xx, yy) = (xy + (x - mx) * (y - my), xx + (x - mx).powi(2), yy + (y - my).powi(2));
+            }
+            xy / (xx * yy).sqrt().max(1e-9)
+        };
+        let (lag, good) = (0..100).map(|l| (l, fit(l))).max_by(|x, y| x.1.total_cmp(&y.1)).unwrap();
+        lines += 1;
+        if lines % 6 == 1 {
+            writeln!(f, "{} listening, {} ms later, fits {good:.2}, app {:.0} dB, mic {:.0} dB", clock(now), lag * 5, mean(&a), mean(&m))?;
+        }
+        let mut diff: Vec<f32> = (0..n).filter(|i| a[*i] > -60.0).map(|i| m[i + lag] - a[i]).collect();
+        if good < 0.8 || diff.len() < n / 4 {
+            continue;
+        }
+        diff.sort_by(|x, y| x.total_cmp(y));
+        let usual = diff[diff.len() / 2];
+        let (mut run, mut deep) = (0, 0f32);
+        for i in 0..n {
+            // The quietest of the last 20 ms, so a drum hit that is a moment off does not count.
+            let should = (i.saturating_sub(3)..=i).map(|k| a[k]).fold(f32::MAX, f32::min) + usual;
+            let low = m[i + lag] - should;
+            if a[i] > -50.0 && low < -12.0 {
+                (run, deep) = (run + 1, deep.min(low));
+                continue;
+            }
+            let at = now - (qpc - (t0 + (i + lag) as f64 * 50_000.0)) / 1e7;
+            if run >= 2 && at > told {
+                writeln!(f, "{} QUIET for {} ms, {:.0} dB too low, the app played on", clock(at - run as f64 * 0.005), run * 5, -deep)?;
+                told = at;
+            }
+            (run, deep) = (0, 0.0);
+        }
+    }
+    Ok(())
+}
+
+/// How far a microphone's clock is off the PC's, in millionths: what it counts, and what its time stamps say.
+pub fn clock(mic: &str, secs: f32) -> Res<()> {
+    let (came, says, _) = record_arrival(find(mic, Direction::Capture)?.get_iaudioclient()?, secs)?;
+    // The line under the arrivals: a block can come late, never early.
+    let slope = |v: &[(f64, f32)]| {
+        let part = v.len() / 4;
+        let low = |from: usize| (from..from + part).step_by(48).map(|i| (v[i].0 / 1e7 - i as f64 / 48000.0, i)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+        let (a, b) = (low(48000), low(v.len() - part));
+        (b.0 - a.0) / ((b.1 - a.1) as f64 / 48000.0) * 1e6
+    };
+    println!("{mic}: by arrival {:+.0} ppm, by its time stamps {:+.0} ppm", slope(&came), slope(&says));
+    Ok(())
+}
+
+/// Does the speaker skip by itself? Compares what an app plays with what the mic hears, and prints the delay over
+/// time. Also looks for holes in the app's own sound. Keeps nothing.
+pub fn slip(pid: u32, mic: &str, secs: f32) -> Res<()> {
+    use realfft::num_complex::Complex32;
+    const WIN: usize = 1 << 15;
+    let id = find(mic, Direction::Capture)?.get_id()?;
+    let ear = thread::spawn(move || {
+        let _ = initialize_mta();
+        record_arrival(DeviceEnumerator::new().unwrap().get_device(&id).unwrap().get_iaudioclient().unwrap(), secs).map(|r| r.1).map_err(|e| e.to_string())
+    });
+    let (_, app, _) = record_arrival(AudioClient::new_application_loopback_client(pid, true)?, secs)?;
+    let ear = ear.join().unwrap()?;
+    // Both on one even time line, by their own stamps.
+    let t0 = app[0].0.max(ear[0].0);
+    let even = |r: &[(f64, f32)]| {
+        let mut v = vec![0f32; (secs * 48000.0) as usize];
+        for (t, s) in r {
+            let i = ((t - t0) / 1e7 * 48000.0).round();
+            if i >= 0.0 && (i as usize) < v.len() { v[i as usize] = *s }
+        }
+        v
+    };
+    println!("{} and {} frames, app loudest {:.3}, mic loudest {:.3}", app.len(), ear.len(), peak(&app), peak(&ear));
+    let (a, m) = (even(&app), even(&ear));
+    let mut run = 0;
+    for (i, s) in app.iter().enumerate() {
+        if s.1 == 0.0 { run += 1; continue }
+        if (48..24000).contains(&run) && i > run + 480 {
+            let before = peak(&app[i - run - 480..i - run]);
+            if before > 0.01 { println!("hole in the app's own sound: {:.1} ms at {:.2} s, {before:.3} before it", run as f32 / 48.0, (s.0 - t0) / 1e7) }
+        }
+        run = 0;
+    }
+    let mut plan = realfft::RealFftPlanner::<f32>::new();
+    let (fwd, back) = (plan.plan_fft_forward(WIN * 2), plan.plan_fft_inverse(WIN * 2));
+    let spec = |v: &[f32]| {
+        let mut x = vec![0f32; WIN * 2];
+        x[..v.len()].copy_from_slice(v);
+        let mut y = fwd.make_output_vec();
+        let _ = fwd.process(&mut x, &mut y);
+        y
+    };
+    // The beat fits in many places, but only the truth fits all the time. So: everything together, for every drift.
+    let starts: Vec<usize> = (0..a.len().saturating_sub(WIN * 2)).step_by(WIN / 2).collect();
+    let fits: Vec<Vec<f32>> = starts.iter().map(|&at| {
+        let (x, y) = (spec(&a[at..at + WIN]), spec(&m[at..at + WIN * 2]));
+        let mut c: Vec<Complex32> = x.iter().zip(&y).enumerate().map(|(k, (x, y))| {
+            let (z, hz) = (x.conj() * y, k as f32 * 48000.0 / (WIN * 2) as f32);
+            if (300.0..6000.0).contains(&hz) { z / (z.norm() + 1e-9) } else { Complex32::default() }
+        }).collect();
+        let mut r = back.make_output_vec();
+        let _ = back.process(&mut c, &mut r);
+        r.truncate(WIN);
+        r
+    }).collect();
+    let try_all = |from: usize, to: usize| {
+        let mut found: Vec<(f32, i32, usize)> = Vec::new();
+        for ppm in (-200..=200).step_by(10) {
+            let mut sum = vec![0f32; WIN];
+            for (r, at) in fits[from..to].iter().zip(&starts[from..to]) {
+                let off = ((*at - starts[from]) as f64 * ppm as f64 * 1e-6).round() as i64;
+                for (l, s) in sum.iter_mut().enumerate() {
+                    *s += r.get((l as i64 + off) as usize).copied().unwrap_or(0.0);
+                }
+            }
+            let noise = (sum.iter().map(|v| v * v).sum::<f32>() / WIN as f32).sqrt();
+            let best = (0..WIN).max_by(|i, j| sum[*i].abs().total_cmp(&sum[*j].abs())).unwrap();
+            found.push((sum[best].abs() / noise, ppm, best));
+        }
+        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        found
+    };
+    for f in try_all(0, fits.len()).iter().take(4) {
+        println!("whole {secs:.0} s: delay {:7.2} ms at the start, drifting {:4} ppm, clear {:4.1}", f.2 as f32 / 48.0, f.1, f.0);
+    }
+    let third = fits.len() / 3;
+    for i in 0..3 {
+        let f = try_all(i * third, (i + 1) * third)[0];
+        println!("part {}: delay {:7.2} ms, clear {:4.1}", i + 1, f.2 as f32 / 48.0, f.0);
+    }
+    Ok(())
+}
+
+/// How hard the limiter works on what an app plays right now, with the Media settings of each config file.
+/// Silent, and keeps nothing.
+pub fn pump(pid: u32, secs: f32, configs: &[&str]) -> Res<()> {
+    use crate::dsp::{Chain, Limiter};
+    let (_, rec, _) = record_arrival(AudioClient::new_application_loopback_client(pid, true)?, secs)?;
+    println!("{:.1} s of sound, loudest {:.2}", rec.len() as f32 / 48000.0, peak(&rec));
+    for file in configs {
+        let c: crate::model::Config = serde_json::from_slice(&std::fs::read(file)?)?;
+        let p = c.params();
+        let (mut chain, mut lim) = (Chain::default(), Limiter::default());
+        let (mut top, mut worst, mut over, mut dips, mut held) = (0f32, 0f32, [0usize; 3], 0, false);
+        for block in rec.chunks(128) {
+            let mut b: Vec<f32> = block.iter().flat_map(|x| [x.1, x.1]).collect();
+            chain.eq(&mut b, &p.ch[2]);
+            let mut out = vec![0f32; b.len()];
+            top = top.max(chain.send(0, &b, &mut out, &p.ch[2]));
+            let dry = out.clone();
+            lim.run(&mut out);
+            for (a, z) in dry.iter().zip(&out).step_by(2).filter(|(a, _)| a.abs() > 1e-3) {
+                let down = 20.0 * (a / z).log10();
+                worst = worst.max(down);
+                over.iter_mut().zip([0.5, 3.0, 6.0]).for_each(|(n, l)| *n += usize::from(down > l));
+                if down > 3.0 && !held { dips += 1 }
+                held = if held { down > 1.5 } else { down > 3.0 };
+            }
+        }
+        let part = over.map(|n| n as f32 * 100.0 / rec.len() as f32);
+        println!("{:<28} peak {:5.2}   turned down at most {worst:4.1} dB   over 0.5 dB {:3.0}%  3 dB {:3.0}%  6 dB {:3.0}%   {:.1} dips a second", c.eq[2][c.active].name, top, part[0], part[1], part[2], dips as f32 / secs);
+    }
+    Ok(())
+}
+
 /// App to output without a microphone, for each lane and parking place. Normal mode only: direct mode can't be recorded.
 pub fn lanes(out: &str, others: &[&str]) -> Res<()> {
     use crate::{engine::*, policy};

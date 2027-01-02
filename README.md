@@ -63,7 +63,7 @@ That is one run. Here are all three:
 
 <img src="docs/img/self-check.png" alt="The self check list, with a green, yellow or red mark for each part" width="900">
 
-**It stays on your PC.** No account, no telemetry, no internet connection. Settings are files in `%LOCALAPPDATA%\siphon`.
+**It stays on your PC.** No account, no telemetry. It only goes online to look for a new version, when you click the button or switch on the daily check. Settings are files in `%LOCALAPPDATA%\siphon`.
 
 ## Before you switch
 
