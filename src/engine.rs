@@ -12,7 +12,7 @@ use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
 use windows_core::w;
 
 use crate::dsp::{Chain, ChanParams, Limiter};
-use crate::policy::{self, Moved};
+use crate::policy::{self, Moved, Side};
 
 pub const MIX: usize = 5; // game, chat, media, aux, mic
 const MIC: usize = 4;
@@ -60,7 +60,17 @@ impl App {
     }
 
     pub fn held(&self) -> bool {
-        self.astray.as_ref().is_some_and(|d| d.contains(SILENT_DEVICE))
+        self.astray.as_ref().is_some_and(|d| d.contains(SILENT_DEVICE) || silent_games().is_some_and(|g| g.name == *d))
+    }
+
+    /// Why it can not go to channel `ch`, and what to do about it. `None` when it can.
+    pub fn stuck(&self, ch: usize) -> Option<String> {
+        let on = self.astray.as_ref()?;
+        match (self.held(), ch) {
+            (true, GAME) => None,
+            (true, _) => Some(format!("{} picked its own speaker, so it stays in Game. In its settings, set the speaker to Default.", self.name)),
+            _ => Some(format!("{} plays straight to {on}. In its settings, set the speaker to Default.", self.name)),
+        }
     }
 }
 
@@ -111,6 +121,8 @@ pub struct Shared {
     /// True while direct mode is really on.
     pub direct: AtomicBool,
     pub keys: Keys,
+    /// Our virtual mic is the one Windows gives to apps that are set to Default.
+    pub mic_ours: AtomicBool,
     pub error: Mutex<Option<String>>,
     pub error_at: Mutex<Option<Instant>>,
     pub health: Mutex<Health>,
@@ -1090,9 +1102,9 @@ fn in_mta<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T
     .ok()
 }
 
-/// The speakers Windows uses, or used before we stood in for them.
-fn speakers_in_use() -> Vec<String> {
-    in_mta(|| policy::standing_in().map(|s| s.before.to_vec()).or_else(|| policy::defaults_now().ok().map(|d| d.to_vec()))).flatten().unwrap_or_default()
+/// The speakers or microphones Windows uses, or used before we stood in for them.
+fn in_use(side: Side) -> Vec<String> {
+    in_mta(move || policy::standing_in(side).map(|s| s.before.to_vec()).or_else(|| policy::defaults_now(side).ok().map(|d| d.to_vec()))).flatten().unwrap_or_default()
 }
 
 /// Never one that is somebody's real speaker: optical can have a receiver on it.
@@ -1103,17 +1115,30 @@ fn pick_silent<'a>(all: &'a [Output], in_use: &[String]) -> Option<&'a Output> {
 /// Where everything but games is parked. Decided once, so the engine and the window always agree.
 pub fn silent_others() -> Option<&'static Output> {
     static PICKED: std::sync::OnceLock<Option<Output>> = std::sync::OnceLock::new();
-    PICKED.get_or_init(|| pick_silent(&devices(Direction::Render, |_| true), &speakers_in_use()).cloned()).as_ref()
+    PICKED.get_or_init(|| pick_silent(&devices(Direction::Render, |_| true), &in_use(Side::Speaker)).cloned()).as_ref()
+}
+
+/// Steam's silent speaker. Without it a virtual cable does the same job, if there is another one left for the mic.
+fn pick_games<'a>(all: &'a [Output], in_use: &[String]) -> Option<&'a Output> {
+    let steam = all.iter().find(|o| o.name.contains(SILENT_DEVICE));
+    let cables: Vec<&Output> = all.iter().filter(|o| is_cable(&o.name) && !o.name.contains("Steam Streaming")).collect();
+    steam.or_else(|| cables.iter().rev().copied().find(|o| cables.len() > 1 && !in_use.contains(&o.id)))
+}
+
+/// Where games are parked, which is also Windows' default speaker while we place every app.
+pub fn silent_games() -> Option<&'static Output> {
+    static PICKED: std::sync::OnceLock<Option<Output>> = std::sync::OnceLock::new();
+    PICKED.get_or_init(|| pick_games(&devices(Direction::Render, |_| true), &in_use(Side::Speaker)).cloned()).as_ref()
 }
 
 fn is_silent(o: &Output) -> bool {
-    silent_others().is_some_and(|s| s.id == o.id)
+    [silent_others(), silent_games()].iter().flatten().any(|s| s.id == o.id)
 }
 
 /// The outputs to start with on a new PC: what Windows plays to now, then any other real one.
 pub fn first_outputs(all: &[Output]) -> [Option<Output>; 2] {
     let usable: Vec<&Output> = all.iter().filter(|o| !is_silent(o)).collect();
-    let now = speakers_in_use();
+    let now = in_use(Side::Speaker);
     let first = usable.iter().find(|o| now.contains(&o.id)).or(usable.first()).copied();
     let second = usable.iter().find(|o| first.is_some_and(|f| f.id != o.id)).copied();
     [first.cloned(), second.cloned()]
@@ -1125,6 +1150,26 @@ fn real(name: &str) -> bool {
 
 pub fn outputs() -> Vec<Output> {
     devices(Direction::Render, real)
+}
+
+/// Real speakers, to fall back on.
+pub fn speakers() -> Vec<Output> {
+    outputs().into_iter().filter(|o| !is_silent(o)).collect()
+}
+
+/// Real microphones, to fall back on.
+pub fn mics() -> Vec<Output> {
+    inputs().into_iter().filter(|o| !is_cable(&o.name)).collect()
+}
+
+/// The microphone to start with on a new PC: the one Windows uses. Never the end of a cable, or we would hear ourselves.
+pub fn first_input(all: &[Output]) -> Option<&Output> {
+    pick_input(all, &in_use(Side::Mic))
+}
+
+fn pick_input<'a>(all: &'a [Output], now: &[String]) -> Option<&'a Output> {
+    let real = || all.iter().filter(|o| !is_cable(&o.name));
+    real().find(|o| now.contains(&o.id)).or_else(|| real().next())
 }
 
 /// The microphone end of a virtual cable: same driver name in the brackets.
@@ -1144,7 +1189,7 @@ pub fn virtual_mics() -> Vec<Output> {
 }
 
 fn is_cable(name: &str) -> bool {
-    name.contains("Steam Streaming Microphone") || name.contains("CABLE")
+    name.contains("Steam Streaming Microphone") || name.to_lowercase().contains("cable")
 }
 
 struct Control {
@@ -1190,6 +1235,14 @@ struct Control {
     pulled: Vec<Instant>,
     mic: Option<Capture>,
     stream: Option<Capture>,
+    /// His real microphone, the microphone end of our cable, and all such ends on this PC.
+    mic_id: String,
+    cable_mic: String,
+    cable_mics: Vec<String>,
+    /// When the cable was last seen open.
+    fed: Option<Instant>,
+    /// When something else changed the default microphone under us, lately.
+    mic_pulled: Vec<Instant>,
 }
 
 impl Control {
@@ -1202,7 +1255,7 @@ impl Control {
 
     /// One grab for the whole game device, open as long as we run.
     fn open_game_lane(&mut self) {
-        let Some(id) = self.park[0].clone() else { return self.shared.fail("games", "Steam Streaming Speakers not found") };
+        let Some(id) = self.park[0].clone() else { return self.shared.fail("games", "no silent device for games, like Steam Streaming Speakers") };
         self.game.push(keep_awake(id.clone(), self.shared.clone()));
         let (cap, rx, newest) = start_capture(move || device_client(&id), None, true, self.shared.clone());
         self.add_app(Source::new(GAME_PID, GAME, rx, newest));
@@ -1384,13 +1437,13 @@ impl Control {
         let heard = !self.shared.playing_to.lock().unwrap().is_empty();
         if !self.auto || !heard || self.pulled.len() > 5 {
             if was {
-                policy::step_back();
+                policy::step_back(Side::Speaker);
                 self.shared.keys.ours.store(false, Relaxed);
             }
             return;
         }
         let silent: Vec<String> = self.park.iter().flatten().cloned().collect();
-        match self.need_guard().and_then(|_| policy::stand_in(&game, &silent, &self.out)) {
+        match self.need_guard().and_then(|_| policy::stand_in(Side::Speaker, &game, &silent, &self.out)) {
             Ok(changed) => {
                 if changed && was {
                     self.pulled.push(Instant::now());
@@ -1401,6 +1454,43 @@ impl Control {
                 self.shared.keys.ours.store(true, Relaxed);
             }
             Err(e) => self.shared.fail("default speaker", e),
+        }
+    }
+
+    /// The same for the microphone, so an app on Default gets the clean one. Low latency or not.
+    fn check_default_mic(&mut self) {
+        if policy::ENDING.load(Relaxed) {
+            return;
+        }
+        if !self.shared.stream_to.lock().unwrap().is_empty() {
+            self.fed = Some(Instant::now());
+        }
+        if self.mic_pulled.len() <= 5 {
+            self.mic_pulled.retain(|t| t.elapsed() < Duration::from_secs(15));
+        }
+        let was = self.shared.mic_ours.load(Relaxed);
+        // Windows cuts the cable off for a moment now and then. Changing the default each time would disturb a call.
+        let fed = self.fed.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        let whole = self.mic.is_some() && !self.cable_mic.is_empty() && self.cable_mic != self.mic_id;
+        if !whole || !fed || self.mic_pulled.len() > 5 {
+            // Also clears up after a run that ended with the PC.
+            if was || self.started.elapsed() > Duration::from_secs(10) && policy::standing_in(Side::Mic).is_some() {
+                policy::step_back(Side::Mic);
+                self.shared.mic_ours.store(false, Relaxed);
+            }
+            return;
+        }
+        match self.need_guard().and_then(|_| policy::stand_in(Side::Mic, &self.cable_mic, &self.cable_mics, &self.mic_id)) {
+            Ok(changed) => {
+                if changed && was {
+                    self.mic_pulled.push(Instant::now());
+                    if self.mic_pulled.len() > 5 {
+                        self.shared.fail("default microphone", "another program keeps changing it");
+                    }
+                }
+                self.shared.mic_ours.store(true, Relaxed);
+            }
+            Err(e) => self.shared.fail("default microphone", e),
         }
     }
 
@@ -1415,7 +1505,7 @@ impl Control {
     /// He took an app out. The default is us now, so "its own output" has to be his real speaker by name.
     fn let_out(&self, pid: u32) {
         if self.shared.keys.ours.load(Relaxed)
-            && let Some(s) = policy::standing_in()
+            && let Some(s) = policy::standing_in(Side::Speaker)
         {
             let _ = policy::set(pid, &s.before.map(|id| policy::long_id(&id)));
         }
@@ -1467,6 +1557,8 @@ impl Control {
         if let Some(c) = self.mic.take() {
             c.end();
         }
+        self.mic_id = id.clone().unwrap_or_default();
+        self.mic_pulled.clear();
         if let Some(id) = id {
             let sh = self.shared.clone();
             let (played, echo) = crate::echo::pair();
@@ -1507,8 +1599,12 @@ impl Control {
         if let Some(c) = self.stream.take() {
             c.end();
         }
+        (self.cable_mic, self.fed) = (String::new(), None);
+        self.mic_pulled.clear();
         let Some(to) = to else { return };
         let mic = mic_end(&to.name);
+        self.cable_mic = mic.as_ref().map(|m| m.id.clone()).unwrap_or_default();
+        self.cable_mics = devices(Direction::Capture, is_cable).into_iter().map(|d| d.id).collect();
         *self.shared.stream_mic.lock().unwrap() = mic.as_ref().map(|m| m.name.clone()).unwrap_or_default();
         if let Some(m) = mic {
             if to.name.contains("Steam Streaming")
@@ -1642,6 +1738,7 @@ impl Engine {
         shared.delay.store(600, Relaxed);
         shared.delay_game.store(240, Relaxed);
         shared.keys.ours.store(true, Relaxed);
+        shared.mic_ours.store(true, Relaxed);
         shared.ai_ready.store(true, Relaxed);
         shared.echo_left.store(0.1f32.to_bits(), Relaxed);
         *shared.stream_mic.lock().unwrap() = "Microphone (Steam Streaming Microphone)".into();
@@ -1656,11 +1753,18 @@ impl Engine {
         sh.playing_to.lock().unwrap().clear();
         sh.direct.store(false, Relaxed);
         sh.keys.ours.store(false, Relaxed);
+        sh.mic_ours.store(false, Relaxed);
         sh.delay.store(1200, Relaxed);
         sh.fail("output", "device went away");
         let mut h = sh.health.lock().unwrap();
         (h.gaps, h.mic) = ([14, 0], false);
         h.listening[0].1 = "Microphone (fifine Microphone)".into();
+    }
+
+    /// Discord with a speaker of its own, for a look at what we say then.
+    pub fn demo_stuck(&self) {
+        let mut apps = self.shared.apps.lock().unwrap();
+        apps.iter_mut().filter(|a| a.name == "Discord").for_each(|a| a.astray = Some(format!("Speakers ({SILENT_DEVICE})")));
     }
 
     /// Keeps the demo meters up.
@@ -1685,8 +1789,8 @@ impl Engine {
             // The variable is for tests only.
             let find = |n: &str| crate::probe::find(n, Direction::Render).ok().and_then(|d| d.get_id().ok());
             let others = std::env::var("SIPHON_OTHERS").map_or_else(|_| silent_others().map(|o| o.id.clone()), |n| find(&n));
-            let park = [find(SILENT_DEVICE), others];
-            let mut c = Control { shared: sh, rt, park, game: Vec::new(), wanted: HashMap::new(), auto: false, guessed: Vec::new(), refused: Vec::new(), live: HashMap::new(), astray: HashMap::new(), guard: None, out: String::new(), out_name: String::new(), direct: false, asked: Instant::now(), again: 0, gaps: Default::default(), mic_blocks: 0, rounds: 0, logged: (Instant::now(), Default::default()), heard: [0; 4], times: 1, late: (Instant::now(), 0), started: Instant::now(), knob: None, pulled: Vec::new(), mic: None, stream: None };
+            let park = [silent_games().map(|o| o.id.clone()), others];
+            let mut c = Control { shared: sh, rt, park, game: Vec::new(), wanted: HashMap::new(), auto: false, guessed: Vec::new(), refused: Vec::new(), live: HashMap::new(), astray: HashMap::new(), guard: None, out: String::new(), out_name: String::new(), direct: false, asked: Instant::now(), again: 0, gaps: Default::default(), mic_blocks: 0, rounds: 0, logged: (Instant::now(), Default::default()), heard: [0; 4], times: 1, late: (Instant::now(), 0), started: Instant::now(), knob: None, pulled: Vec::new(), mic: None, stream: None, mic_id: String::new(), cable_mic: String::new(), cable_mics: Vec::new(), fed: None, mic_pulled: Vec::new() };
             c.knob = c.park[0].as_ref().and_then(|id| policy::volume_of(id).ok());
             c.open_game_lane();
             let mut last = Instant::now() - Duration::from_secs(9);
@@ -1706,7 +1810,7 @@ impl Engine {
                         c.pulled.clear();
                         if !on {
                             // Also clears up after a run that ended with the PC.
-                            policy::step_back();
+                            policy::step_back(Side::Speaker);
                             c.shared.keys.ours.store(false, Relaxed);
                             for exe in std::mem::take(&mut c.guessed) {
                                 c.wanted.remove(&exe);
@@ -1740,8 +1844,9 @@ impl Engine {
                     }
                     Ok(Ctl::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                         // First, so whatever starts playing now is heard.
-                        policy::step_back();
+                        policy::step_back_both();
                         c.shared.keys.ours.store(false, Relaxed);
+                        c.shared.mic_ours.store(false, Relaxed);
                         c.refused.clear();
                         c.game.drain(..).for_each(Capture::end);
                         c.set_stream(None);
@@ -1759,9 +1864,11 @@ impl Engine {
                 c.read_keys();
                 if last.elapsed() > Duration::from_millis(700) {
                     c.check_output();
-                    c.check_default();
                     c.check_health();
+                    // Apps get their place first. Discord opens its speaker again when the default changes, and only then looks where.
                     c.scan();
+                    c.check_default();
+                    c.check_default_mic();
                     last = Instant::now();
                 }
             }
@@ -1890,6 +1997,43 @@ mod tests {
         assert_eq!(pick(&all, &["3"]).as_deref(), Some("2"));
         assert_eq!(pick(&all[..2], &["1"]).as_deref(), Some("2"));
         assert_eq!(pick(&all[..1], &["1"]), None);
+    }
+
+    #[test]
+    fn games_get_a_cable_only_when_one_is_left_for_the_mic() {
+        let o = |id: &str, name: &str| Output { id: id.into(), name: name.into() };
+        let pick = |all: &[Output], used: &str| pick_games(all, &[used.to_string()]).map(|o| o.id.clone());
+        let (usb, steam) = (o("usb", "Speakers (USB)"), o("steam", "Speakers (Steam Streaming Speakers)"));
+        let (a, b) = (o("a", "CABLE-A Input (VB-Audio Cable A)"), o("b", "CABLE-B Input (VB-Audio Cable B)"));
+        assert_eq!(pick(&[a.clone(), b.clone(), steam.clone()], "usb").as_deref(), Some("steam"));
+        assert_eq!(pick(&[usb.clone(), a.clone(), b.clone()], "usb").as_deref(), Some("b"));
+        // Never one he listens to.
+        assert_eq!(pick(&[usb.clone(), a.clone(), b], "b").as_deref(), Some("a"));
+        assert_eq!(pick(&[usb.clone(), a], "usb"), None);
+        // Steam's microphone cable has a job already.
+        assert_eq!(pick(&[usb, o("m", "Speakers (Steam Streaming Microphone)")], "usb"), None);
+    }
+
+    #[test]
+    fn starts_with_the_mic_windows_uses_and_never_with_a_cable() {
+        let o = |id: &str, name: &str| Output { id: id.into(), name: name.into() };
+        let all = [o("vb", "CABLE Output (VB-Audio Virtual Cable)"), o("cam", "Microphone (Brio 100)"), o("desk", "Microphone (fifine Microphone)")];
+        let pick = |now: &str| pick_input(&all, &[now.to_string()]).map(|o| o.id.clone());
+        assert_eq!(pick("desk").as_deref(), Some("desk"));
+        assert_eq!(pick("vb").as_deref(), Some("cam"));
+        assert_eq!(pick("gone").as_deref(), Some("cam"));
+        assert_eq!(pick_input(&all[..1], &["vb".to_string()]).map(|o| &o.id), None);
+    }
+
+    #[test]
+    fn says_why_an_app_will_not_move() {
+        let app = |on: Option<&str>| App { exe: "d.exe".into(), name: "Discord".into(), playing: true, ch: Some(1), astray: on.map(Into::into) };
+        assert_eq!(app(None).stuck(1), None);
+        let games = app(Some("Speakers (Steam Streaming Speakers)"));
+        assert_eq!(games.shown(), Some(GAME));
+        assert!(games.stuck(1).unwrap().contains("stays in Game"));
+        assert_eq!(games.stuck(GAME), None);
+        assert!(app(Some("Headset (Buds)")).stuck(1).unwrap().contains("straight to Headset (Buds)"));
     }
 
     #[test]

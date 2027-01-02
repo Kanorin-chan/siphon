@@ -54,6 +54,7 @@ fn main() {
         "pump" => probe::pump(f(1, 0.0) as u32, f(2, 20.0), &a[3..].iter().map(String::as_str).collect::<Vec<_>>()),
         "lanes" => probe::lanes(s(1), &a[2..].iter().map(String::as_str).collect::<Vec<_>>()),
         "defaults" => probe::defaults(s(1), s(2)),
+        "standmic" => probe::standmic(s(1), s(2), s(3) == "leave"),
         "games" => probe::games(),
         "micfile" => probe::micfile(s(1), s(2), [f(3, 0.0), f(4, 0.0), f(5, 0.0), f(7, 0.0)], s(6), s(8), f(9, 0.0)),
         "room" => probe::room(s(1), s(2), f(3, 20.0), s(4)),

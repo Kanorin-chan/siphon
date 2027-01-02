@@ -111,11 +111,11 @@ You need **Windows 11**. Windows 10 is too old for grabbing the sound of a singl
 
 | For | You need |
 |---|---|
-| Games, and low latency mode | `Steam Streaming Speakers`. Steam installs it, with `Steam Streaming Microphone`, the first time you stream from this PC with Remote Play |
+| Games, and low latency mode | `Steam Streaming Speakers`. Steam installs it, with `Steam Streaming Microphone`, the first time you stream from this PC with Remote Play. Without it, Siphon uses a second VB-CABLE, if you have one |
 | All other apps | A `Realtek Digital Output` with nothing plugged in. If you have none, Siphon uses `Steam Streaming Microphone` instead |
 | Others hearing your mix | [VB-CABLE](https://vb-audio.com/Cable/), or `Steam Streaming Microphone` if it isn't already used above |
 
-No optical output? Then get VB-CABLE too, or there will be no virtual mic. That setup is new and hasn't been tried on a real PC yet, so please [tell me how it goes](https://github.com/Kanorin-chan/siphon-audio-mixer/issues).
+No optical output? Then get VB-CABLE too, or there will be no virtual mic. VB-CABLE alone is not enough yet: without Steam's devices you also need an optical output. Setups with VB-CABLE haven't been tried on a real PC yet, so please [tell me how it goes](https://github.com/Kanorin-chan/siphon-audio-mixer/issues).
 
 **2. Start it**
 
@@ -123,14 +123,14 @@ No optical output? Then get VB-CABLE too, or there will be no virtual mic. That 
 2. Get `siphon.exe` from [Releases](https://github.com/Kanorin-chan/siphon-audio-mixer/releases) and run it.
 3. Click the gear on **Master** and pick your output and microphone. Low latency is there too.
 4. Drag your apps onto the channels.
-5. In Discord, pick the microphone that Siphon names in the same place.
+5. Leave Discord and your other apps on **Default**, for the speaker and the microphone. Siphon becomes both while it runs. An app that names a speaker itself keeps it, and Siphon tells you when you try to move it.
 6. Click the pulse icon at the top right. Anything that isn't working is on that list.
 
 To start it with Windows, run `siphon.exe install` once in a terminal.
 
 **3. Get rid of it**
 
-Closing the window only hides it. **Quit** in the tray icon's menu gives every app and your default speaker back to Windows. If Siphon crashes, the second process does the same. Then delete `%LOCALAPPDATA%\siphon`, and if you used `install`:
+Closing the window only hides it. **Quit** in the tray icon's menu gives every app, your default speaker and your default microphone back to Windows. If Siphon crashes, the second process does the same. Then delete `%LOCALAPPDATA%\siphon`, and if you used `install`:
 
 ```
 reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Siphon /f

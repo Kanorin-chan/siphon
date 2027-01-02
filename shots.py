@@ -1,5 +1,5 @@
 """Dev only: opens each page, saves target/shots/<page>.png.
-Pages: mixer game chat media aux mic list broken (the self check on a good and a bad day), plus scripted ones: drag dot speaker flip pick choose gate thresh smart lowlat.
+Pages: mixer game chat media aux mic list broken (the self check on a good and a bad day), plus scripted ones: drag dot speaker flip pick choose gate thresh smart stuck lowlat.
 All but drag and lowlat use made-up apps and levels, so they are safe while the app is open.
 Add a window size in points, like 1000x600, to get <page>-1000x600.png instead."""
 import concurrent.futures, os, shutil, struct, subprocess, sys, time

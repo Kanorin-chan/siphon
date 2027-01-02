@@ -39,8 +39,9 @@ pub struct Facts {
     /// The microphone he picked, and the cable others listen to: picked, and really open.
     pub mic: String,
     pub cable: [String; 2],
-    /// The microphone others should pick.
+    /// The microphone others should pick, and whether Windows gives it to apps that are set to Default.
     pub theirs: String,
+    pub default_mic: bool,
     /// Noise cancelling: switched on, and loaded.
     pub ai: [bool; 2],
     pub echo: bool,
@@ -137,6 +138,11 @@ pub fn run(f: &Facts) -> [Group; 3] {
             (_, true) => row("Virtual mic", Good, &short(&f.theirs)),
             _ => row("Virtual mic", Bad, "Gone, trying again"),
         },
+        match (mic && streaming, f.default_mic) {
+            (false, _) => row("Apps on Default", Off, "Not through Siphon"),
+            (_, true) => row("Apps on Default", Good, "Get Siphon's mic"),
+            _ => row("Apps on Default", Warn, "Another program took over"),
+        },
         match (on_cable.is_empty(), around) {
             _ if !streaming => row("Who hears you", Off, "Nobody"),
             (false, _) => row("Who hears you", Good, &on_cable.join(", ")),
@@ -178,7 +184,7 @@ mod tests {
         let s = String::from;
         Facts {
             wanted: s("Acer ET241Y (NVIDIA)"), playing: s("Acer ET241Y (NVIDIA)"), low: [true; 2], used: [true; 2], delay: [4.0, 45.0], default: true, muted: false,
-            mic: s("Microphone (fifine Microphone)"), cable: [s("Cable"), s("Cable")], theirs: s("Microphone (Steam Streaming Microphone)"),
+            mic: s("Microphone (fifine Microphone)"), cable: [s("Cable"), s("Cable")], theirs: s("Microphone (Steam Streaming Microphone)"), default_mic: true,
             ai: [true; 2], echo: true, left: 0.1, loud: true, echo_did: Default::default(), autostart: true, trouble: None,
             health: Health { parking: 2, held: true, gaps: [1, 0], helper: Some(true), mic: true, listening: vec![(s("Discord"), s("Microphone (Steam Streaming Microphone)"))] },
         }
@@ -198,7 +204,7 @@ mod tests {
     #[test]
     fn each_fault_shows_in_its_own_line() {
         let with = |change: &dyn Fn(&mut Facts)| { let mut f = fine(); change(&mut f); f };
-        let cases: [(&str, State, Facts); 12] = [
+        let cases: [(&str, State, Facts); 13] = [
             ("Windows volume", Warn, with(&|f| f.muted = true)),
             ("Silent speakers", Bad, with(&|f| f.health.held = false)),
             ("Virtual mic", Bad, with(&|f| { f.cable[1].clear(); f.health.gaps = [0; 2] })),
@@ -209,6 +215,7 @@ mod tests {
             ("Sound gaps", Warn, with(&|f| f.health.gaps[0] = 12)),
             ("Microphone", Bad, with(&|f| f.health.mic = false)),
             ("Who hears you", Warn, with(&|f| f.health.listening[0].1 = f.mic.clone())),
+            ("Apps on Default", Warn, with(&|f| f.default_mic = false)),
             ("Crash helper", Bad, with(&|f| f.health.helper = Some(false))),
             ("Silent speakers", Bad, with(&|f| f.health.parking = 1)),
         ];

@@ -92,6 +92,8 @@ pub struct Window {
     update: update::Progress,
     /// When the window opened. `None` once the new version has said that it runs.
     fresh: Option<std::time::Instant>,
+    /// The last app he dropped and where, for how long that is ago, and what we have to say about it.
+    dropped: Option<(String, usize, std::time::Instant, Option<String>)>,
     levels: [[f32; 2]; MIX + 1],
     /// What the gate hears, in dB, falling slowly enough to read.
     gate_level: f32,
@@ -509,11 +511,11 @@ impl Window {
         let outputs = crate::engine::outputs();
         let (mut cfg, lib) = Config::load(&outputs);
         let (inputs, virtual_mics) = (crate::engine::inputs(), crate::engine::virtual_mics());
-        let first = |now: &OutCfg, list: &[Output]| match crate::engine::same_device(list, &now.id, &now.name).or(list.first()) {
+        let first = |now: &OutCfg, list: &[Output], new: Option<&Output>| match crate::engine::same_device(list, &now.id, &now.name).or(new) {
             Some(o) => OutCfg { id: o.id.clone(), name: o.name.clone() },
             None => now.clone(),
         };
-        (cfg.mic, cfg.stream) = (first(&cfg.mic, &inputs), first(&cfg.stream, &virtual_mics));
+        (cfg.mic, cfg.stream) = (first(&cfg.mic, &inputs, crate::engine::first_input(&inputs)), first(&cfg.stream, &virtual_mics, virtual_mics.first()));
         let engine = if demo { Engine::demo() } else { Engine::start() };
         let (tray_tx, tray) = std::sync::mpsc::channel();
         let tray_state = std::sync::Arc::new(std::sync::Mutex::new(crate::tray::State::default()));
@@ -534,8 +536,12 @@ impl Window {
         if shot.as_ref().is_some_and(|s| s.0 == "broken") {
             engine.demo_broken();
         }
+        if shot.as_ref().is_some_and(|s| s.0 == "stuck") {
+            engine.demo_stuck();
+        }
         let script = shot.as_ref().and_then(|s| match s.0.as_str() {
             "drag" => Some(vec!["chip:tone-child", "col:2"]),
+            "stuck" => Some(vec!["chip:Discord", "col:1"]),
             "dot" => Some(vec!["dot:2", "goal"]),
             "save" => Some(vec!["save", "save"]),
             "speaker" => Some(vec!["out:1", "out:1"]),
@@ -555,7 +561,7 @@ impl Window {
         let page = if shot.as_ref().is_some_and(|s| s.0 == "speaker") { Page::Chan(MEDIA) } else { page };
         let flipped = shot.as_ref().is_some_and(|s| s.0 == "pick" || s.0 == "choose" || s.0 == "lowlat");
         let shot = shot.map(|s| (s.1, 0));
-        let w = Self { engine, cfg, lib, outputs, inputs, virtual_mics, flipped, page, band: 2, search: None, checklist, found: Vec::new(), looked: std::time::Instant::now(), update: Default::default(), fresh: Some(std::time::Instant::now()), levels: [[0.0; 2]; MIX + 1], gate_level: GATE_LO, shot, dirty: false, seen_games: Vec::new(), tray, tray_state, quitting: false, demo, resized: None, hide_frames: if hidden { 4 } else { 0 }, spots: Default::default(), script };
+        let w = Self { engine, cfg, lib, outputs, inputs, virtual_mics, flipped, page, band: 2, search: None, checklist, found: Vec::new(), looked: std::time::Instant::now(), update: Default::default(), fresh: Some(std::time::Instant::now()), dropped: None, levels: [[0.0; 2]; MIX + 1], gate_level: GATE_LO, shot, dirty: false, seen_games: Vec::new(), tray, tray_state, quitting: false, demo, resized: None, hide_frames: if hidden { 4 } else { 0 }, spots: Default::default(), script };
         w.push();
         w.engine.send(Ctl::Output { id: w.cfg.outs[w.cfg.active].id.clone(), direct: w.cfg.direct });
         w.send_mix();
@@ -748,6 +754,7 @@ impl Window {
             mic: cfg.mic.name.clone(),
             cable: [cfg.stream.name.clone(), sh.stream_to.lock().unwrap().clone()],
             theirs: sh.stream_mic.lock().unwrap().clone(),
+            default_mic: sh.mic_ours.load(Relaxed),
             ai: [cfg.denoise_on, sh.ai_ready.load(Relaxed)],
             echo: cfg.mic_fx.echo,
             left: f32::from_bits(sh.echo_left.load(Relaxed)),
@@ -786,6 +793,23 @@ impl Window {
             chip(&p, pos - vec2(30.0, 10.0), &crate::engine::pretty(&exe), Some(WHITE), true, 200.0);
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         }
+        self.say_why(ui, r, &apps);
+    }
+
+    /// For a few seconds after a drop that can not work. Without it the chip just jumps back.
+    fn say_why(&mut self, ui: &Eui, r: Rect, apps: &[Running]) {
+        self.dropped.take_if(|d| d.2.elapsed().as_secs() >= 12);
+        let Some((exe, ch, _, why)) = self.dropped.as_mut() else { return };
+        // Kept once found: the engine forgets it for a second while it tries again.
+        *why = why.take().or_else(|| apps.iter().find(|a| a.exe == *exe).and_then(|a| a.stuck(*ch)));
+        let Some(why) = why else { return };
+        let p = ui.ctx().layer_painter(LayerId::new(Order::Tooltip, Id::new("why")));
+        let f = font(13.0, "semi");
+        let text = fit(&p, why, f.clone(), r.width() - 90.0);
+        let b = Rect::from_center_size(pos2(r.center().x, r.bottom() - 34.0), vec2(text_width(&p, &text, f) + 50.0, 40.0));
+        p.rect_filled(b, INNER, LINE);
+        p.circle_filled(pos2(b.left() + 18.0, b.center().y), 4.0, COLOR[1]);
+        txt(&p, pos2(b.left() + 32.0, b.center().y), Align2::LEFT_CENTER, text, 13.0, "semi", WHITE);
     }
 
     /// One slider over the two columns it balances. Says how far a side is turned down only when one is.
@@ -896,7 +920,7 @@ impl Window {
         }
         let mic = self.engine.shared.stream_mic.lock().unwrap().clone();
         if !mic.is_empty() {
-            txt(&p, pos2(x0 + 2.0, y - 4.0), Align2::LEFT_CENTER, "In Discord, set your mic to:", 11.5, "med", FAINT);
+            txt(&p, pos2(x0 + 2.0, y - 4.0), Align2::LEFT_CENTER, if self.engine.shared.mic_ours.load(Relaxed) { "Apps on Default get this mic:" } else { "In Discord, set your mic to:" }, 11.5, "med", FAINT);
             let f = font(11.5, "semi");
             txt(&p, pos2(x0 + 2.0, y + 12.0), Align2::LEFT_CENTER, fit(&p, &mic, f, x1 - x0), 11.5, "semi", TEXT);
             y += 30.0;
@@ -1014,6 +1038,7 @@ impl Window {
                     Some(ch) => _ = self.cfg.apps.insert(exe.to_string(), ch),
                     None => _ = self.cfg.apps.remove(&*exe),
                 }
+                self.dropped = ch.map(|ch| (exe.to_string(), ch, std::time::Instant::now(), None));
                 self.dirty = true;
                 self.engine.send(Ctl::Assign { exe: exe.to_string(), ch });
             }

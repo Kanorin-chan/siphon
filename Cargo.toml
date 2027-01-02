@@ -1,6 +1,6 @@
 [package]
 name = "siphon"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "A light audio mixer, EQ and mic chain for Windows 11"
 license = "MIT"

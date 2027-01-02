@@ -70,9 +70,21 @@ pub fn set_default(id: &str) -> windows_core::Result<()> {
     (0..3).try_for_each(|role| set_default_role(id, role))
 }
 
-// ---- standing in for the Windows default speaker ----
-// While we place every app we are the default, so a program that picks its speaker at start picks us.
+// ---- standing in for the Windows default speaker and microphone ----
+// An app left on Default has to come through us without anybody setting anything.
 // On disk before it is done, so whoever is left can undo it.
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Side {
+    Speaker,
+    Mic,
+}
+
+impl Side {
+    fn file(self) -> PathBuf {
+        data_dir().join(if self == Side::Speaker { "default-speaker.json" } else { "default-mic.json" })
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct StandIn {
@@ -84,22 +96,18 @@ pub struct StandIn {
 /// Windows is shutting down: put things back and touch nothing after that.
 pub static ENDING: AtomicBool = AtomicBool::new(false);
 
-fn stand_in_file() -> PathBuf {
-    data_dir().join("default-speaker.json")
+pub fn standing_in(side: Side) -> Option<StandIn> {
+    std::fs::read(side.file()).ok().and_then(|b| serde_json::from_slice(&b).ok())
 }
 
-pub fn standing_in() -> Option<StandIn> {
-    std::fs::read(stand_in_file()).ok().and_then(|b| serde_json::from_slice(&b).ok())
-}
-
-/// Device ids of the default speaker for apps, media and calls.
-pub fn defaults_now() -> windows_core::Result<Routes> {
+/// Device ids of the default speaker or microphone for apps, media and calls.
+pub fn defaults_now(side: Side) -> windows_core::Result<Routes> {
     use windows::Win32::Media::Audio::*;
     let mut out = Routes::default();
     unsafe {
         let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         for (slot, role) in out.iter_mut().zip([eConsole, eMultimedia, eCommunications]) {
-            let id = e.GetDefaultAudioEndpoint(eRender, role)?.GetId()?;
+            let id = e.GetDefaultAudioEndpoint(if side == Side::Speaker { eRender } else { eCapture }, role)?.GetId()?;
             *slot = String::from_utf16_lossy(id.as_wide());
             CoTaskMemFree(Some(id.0.cast()));
         }
@@ -116,12 +124,12 @@ fn remember(before: &Routes, now: &Routes, silent: &[String], spare: &str) -> Ro
 }
 
 /// Makes `ours` the default. Safe to call again and again. True when it was not the default yet.
-pub fn stand_in(ours: &str, silent: &[String], spare: &str) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-    let (now, old) = (defaults_now()?, standing_in());
+pub fn stand_in(side: Side, ours: &str, silent: &[String], spare: &str) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let (now, old) = (defaults_now(side)?, standing_in(side));
     let before = remember(&old.as_ref().map(|o| o.before.clone()).unwrap_or_default(), &now, silent, spare);
     let new = StandIn { ours: ours.into(), before };
     if old.as_ref() != Some(&new) {
-        std::fs::write(stand_in_file(), serde_json::to_vec_pretty(&new)?)?;
+        std::fs::write(side.file(), serde_json::to_vec_pretty(&new)?)?;
     }
     if now.iter().all(|n| n == ours) {
         return Ok(false);
@@ -131,18 +139,23 @@ pub fn stand_in(ours: &str, silent: &[String], spare: &str) -> Result<bool, Box<
 }
 
 /// Gives the default back. A choice made since then by him or another program stays.
-pub fn step_back() {
-    let Some(s) = standing_in() else { return };
-    let ours = |role: usize| defaults_now().is_ok_and(|n| n[role] == s.ours);
+pub fn step_back(side: Side) {
+    let Some(s) = standing_in(side) else { return };
+    let ours = |role: usize| defaults_now(side).is_ok_and(|n| n[role] == s.ours);
     for role in (0..3).filter(|r| ours(*r)) {
         let _ = set_default_role(&s.before[role], role);
         // That device may be unplugged by now. Any real one beats silence.
         if ours(role) {
-            let real = crate::engine::outputs().into_iter().filter(|o| crate::engine::silent_others().is_none_or(|s| s.id != o.id));
-            let _ = real.take_while(|_| ours(role)).map(|o| set_default_role(&o.id, role)).count();
+            let real = if side == Side::Speaker { crate::engine::speakers() } else { crate::engine::mics() };
+            let _ = real.into_iter().take_while(|_| ours(role)).map(|o| set_default_role(&o.id, role)).count();
         }
     }
-    let _ = std::fs::remove_file(stand_in_file());
+    let _ = std::fs::remove_file(side.file());
+}
+
+pub fn step_back_both() {
+    step_back(Side::Speaker);
+    step_back(Side::Mic);
 }
 
 /// Windows is about to end us, guard included. After this nothing is left to put things back.
@@ -150,7 +163,7 @@ pub fn end_session() {
     ENDING.store(true, Ordering::Relaxed);
     let _ = std::thread::spawn(|| {
         let _ = wasapi::initialize_mta();
-        step_back();
+        step_back_both();
         restore_except(&|_| false);
     })
     .join();
@@ -411,7 +424,7 @@ impl Drop for MainLock {
     }
 }
 
-/// Runs in a second copy of the exe: waits for the app to end, then puts the default speaker and every app back.
+/// Runs in a second copy of the exe: waits for the app to end, then puts the default speaker, the default mic and every app back.
 pub fn guard(pid: u32) {
     wait_exit(pid);
     loop {
@@ -419,7 +432,7 @@ pub fn guard(pid: u32) {
             let _ = unsafe { CloseHandle(h) };
             return; // a new instance took over
         }
-        step_back();
+        step_back_both();
         if restore_except(&|_| false) == 0 {
             return;
         }

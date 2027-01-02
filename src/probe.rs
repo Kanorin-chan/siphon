@@ -1977,11 +1977,37 @@ pub fn lanes(out: &str, others: &[&str]) -> Res<()> {
     Ok(())
 }
 
+/// Makes `cable` the default microphone the way the engine does, and gives the old one back. Calls on Default notice it.
+/// With `leave` it stops half way, like a crash. The next run without it has to clean up.
+pub fn standmic(cable: &str, his: &str, leave: bool) -> Res<()> {
+    use crate::policy::{Side::Mic, defaults_now, stand_in, standing_in, step_back};
+    let show = |when: &str| -> Res<()> {
+        let names: Vec<String> = defaults_now(Mic)?.iter().map(|id| DeviceEnumerator::new().and_then(|e| e.get_device(id)?.get_friendlyname()).unwrap_or_default()).collect();
+        println!("{when:<8} {names:?}  remembered: {}", standing_in(Mic).is_some());
+        Ok(())
+    };
+    if cable.is_empty() || his.is_empty() {
+        return Err("name the cable's microphone end and the real microphone".into());
+    }
+    let (ours, his) = (find(cable, Direction::Capture)?.get_id()?, find(his, Direction::Capture)?.get_id()?);
+    show("before")?;
+    let first = stand_in(Mic, &ours, std::slice::from_ref(&ours), &his).map_err(|e| e.to_string())?;
+    show("ours")?;
+    println!("changed: {first}, and when asked again: {}", stand_in(Mic, &ours, std::slice::from_ref(&ours), &his).map_err(|e| e.to_string())?);
+    if !leave {
+        step_back(Mic);
+        show("after")?;
+    }
+    Ok(())
+}
+
 /// Windows' defaults back to real devices, so nothing depends on Sonar running.
+/// Without names it only shows them. An empty name used to match the first device, and made that the default.
 pub fn defaults(out: &str, mic: &str) -> Res<()> {
     for (name, dir) in [(out, Direction::Render), (mic, Direction::Capture)] {
-        let d = find(name, dir)?;
-        crate::policy::set_default(&d.get_id()?)?;
+        if !name.is_empty() {
+            crate::policy::set_default(&find(name, dir)?.get_id()?)?;
+        }
         let now = DeviceEnumerator::new()?.get_default_device_for_role(dir, Role::Communications)?.get_friendlyname()?;
         println!("default {}: {now}", if dir == Direction::Render { "output" } else { "mic" });
     }
