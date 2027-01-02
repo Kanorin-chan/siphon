@@ -13,7 +13,7 @@ use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
-const HOME: &str = "https://github.com/Kanorin-chan/siphon-audio-mixer";
+pub const HOME: &str = "https://github.com/Kanorin-chan/siphon-audio-mixer";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The public half of the key, X and Y. Changing it locks everybody out of updates who has an older version.
 const KEY: [u8; 64] = [
@@ -61,7 +61,7 @@ fn home() -> String {
 }
 
 /// Three plain numbers and nothing else, because it ends up in an address.
-fn numbers(v: &str) -> Option<[u32; 3]> {
+pub fn numbers(v: &str) -> Option<[u32; 3]> {
     let n: Vec<u32> = v.split('.').map(|p| p.parse().ok().filter(|_| p.bytes().all(|b| b.is_ascii_digit()))).collect::<Option<_>>()?;
     n.try_into().ok()
 }
@@ -195,7 +195,7 @@ pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// The new one under the name of the one that runs, which stays next to it. A running exe can be renamed.
-fn swap(exe: &Path, new: &Path) -> Res<()> {
+pub fn swap(exe: &Path, new: &Path) -> Res<()> {
     let old = old_of(exe);
     let _ = std::fs::remove_file(&old);
     rename(exe, &old).map_err(|e| format!("Siphon's file can't be replaced: {e}"))?;

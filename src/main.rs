@@ -6,6 +6,7 @@ mod dsp;
 mod echo;
 mod engine;
 mod games;
+mod install;
 mod mic;
 mod model;
 mod policy;
@@ -73,7 +74,8 @@ fn main() {
         "delay" => probe::delay(s(1), s(2), f(3, 6.0), f(4, 0.05)),
         "routes" => probe::routes(s(1).parse().unwrap_or(0)),
         "shot" => window(Some((s(1).into(), s(2).into())), false, s(3)),
-        "install" => install(),
+        "install" => install::quietly().map_err(Into::into),
+        "uninstall" => install::remove().map_err(Into::into),
         "after-update" => {
             update::after(s(1).parse().unwrap_or(0), s(2).as_ref());
             Ok(())
@@ -85,33 +87,15 @@ fn main() {
         #[cfg(debug_assertions)]
         "sign" => update::sign(s(1), s(2), s(3), s(4)),
         "ico" => std::fs::write(s(1), tray::ico_file()).map_err(Into::into),
+        "--tray" if install::at_start(false) => Ok(()),
         "--tray" => window(None, true, ""),
+        "" if install::at_start(true) => Ok(()),
         _ => window(None, false, ""),
     };
     if let Err(e) = r {
         eprintln!("ERROR {e}");
         std::process::exit(1);
     }
-}
-
-/// Copies this exe to its own folder, so rebuilds never touch the running one, and starts it with Windows.
-fn install() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = policy::data_dir().join("app");
-    std::fs::create_dir_all(&dir)?;
-    let to = dir.join("siphon.exe");
-    // A running exe can be renamed, not overwritten.
-    if to.exists() {
-        let old = dir.join("siphon.old.exe");
-        let _ = std::fs::remove_file(&old);
-        update::rename(&to, &old)?;
-    }
-    std::fs::copy(std::env::current_exe()?, &to)?;
-    let run = format!("\"{}\" --tray", to.display());
-    let ok = std::process::Command::new("reg")
-        .args(["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Siphon", "/t", "REG_SZ", "/d", &run, "/f"])
-        .status()?;
-    println!("installed to {}, starts with Windows: {}", to.display(), ok.success());
-    Ok(())
 }
 
 /// `size` is for screenshots only, like "1000x600".

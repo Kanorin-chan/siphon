@@ -120,21 +120,19 @@ No optical output? Then get VB-CABLE too, or there will be no virtual mic. VB-CA
 **2. Start it**
 
 1. Close SteelSeries GG if it is running. Two programs moving the same apps will fight.
-2. Get `siphon.exe` from [Releases](https://github.com/Kanorin-chan/siphon-audio-mixer/releases) and run it.
+2. [**Download siphon.exe**](https://github.com/Kanorin-chan/siphon-audio-mixer/releases/latest/download/siphon.exe), open it and say yes to **Install Siphon?** It moves into its own folder, gets a Start menu entry and starts with Windows. Then you can delete the download. Say no to only run it from where it is.
 3. Click the gear on **Master** and pick your output and microphone. Low latency is there too.
 4. Drag your apps onto the channels.
 5. Leave Discord and your other apps on **Default**, for the speaker and the microphone. Siphon becomes both while it runs. An app that names a speaker itself keeps it, and Siphon tells you when you try to move it.
 6. Click the pulse icon at the top right. Anything that isn't working is on that list.
 
-To start it with Windows, run `siphon.exe install` once in a terminal.
+**Updates:** click the pulse icon, then **Check for updates**. Opening a newer download works too: it replaces the one you have and keeps your settings.
 
 **3. Get rid of it**
 
-Closing the window only hides it. **Quit** in the tray icon's menu gives every app, your default speaker and your default microphone back to Windows. If Siphon crashes, the second process does the same. Then delete `%LOCALAPPDATA%\siphon`, and if you used `install`:
+Closing the window only hides it. **Quit** in the tray icon's menu gives every app, your default speaker and your default microphone back to Windows. If Siphon crashes, the second process does the same.
 
-```
-reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Siphon /f
-```
+To remove it, open Windows' **Settings > Apps > Installed apps** and uninstall Siphon there. Your settings and presets stay in `%LOCALAPPDATA%\siphon` until you delete that folder.
 
 ## How it works
 

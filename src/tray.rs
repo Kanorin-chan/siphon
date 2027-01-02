@@ -27,6 +27,8 @@ pub struct State {
 const CLICKED: u32 = WM_APP + 1;
 /// A second copy was started and wants this one's window instead.
 const SHOW: u32 = WM_APP + 2;
+/// A newer copy wants to take our place.
+const LEAVE: u32 = WM_APP + 3;
 const CLASS: PCWSTR = w!("siphon-tray");
 const OPEN: usize = 1;
 const QUIT: usize = 2;
@@ -78,6 +80,17 @@ pub fn show_running() -> bool {
     false
 }
 
+/// Asks the copy that runs to quit, like its menu does. Gives its process id, or `None` when none runs.
+pub fn ask_to_quit() -> Option<u32> {
+    unsafe {
+        let h = FindWindowW(CLASS, None).ok()?;
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let _ = PostMessageW(Some(h), LEAVE, WPARAM(0), LPARAM(0));
+        (pid != 0).then_some(pid)
+    }
+}
+
 pub fn hide_window() {
     unsafe {
         if let Ok(h) = FindWindowW(None, &HSTRING::from(TITLE)) {
@@ -125,6 +138,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
     if msg == SHOW {
         send(Cmd::Show);
+        return LRESULT(0);
+    }
+    if msg == LEAVE {
+        send(Cmd::Quit);
         return LRESULT(0);
     }
     if msg == CLICKED {

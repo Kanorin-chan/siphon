@@ -321,9 +321,28 @@ pub fn exe_path(pid: u32) -> Option<String> {
 }
 
 pub fn wait_exit(pid: u32) {
+    wait_ms(pid, INFINITE);
+}
+
+/// True when it is gone in time.
+pub fn wait_exit_for(pid: u32, most: std::time::Duration) -> bool {
+    wait_ms(pid, most.as_millis() as u32)
+}
+
+fn wait_ms(pid: u32, ms: u32) -> bool {
     unsafe {
-        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            WaitForSingleObject(h as HANDLE, INFINITE);
+        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return true };
+        let gone = WaitForSingleObject(h as HANDLE, ms) == windows::Win32::Foundation::WAIT_OBJECT_0;
+        let _ = CloseHandle(h);
+        gone
+    }
+}
+
+/// Ends a process the hard way.
+pub fn end(pid: u32) {
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            let _ = TerminateProcess(h, 1);
             let _ = CloseHandle(h);
         }
     }
